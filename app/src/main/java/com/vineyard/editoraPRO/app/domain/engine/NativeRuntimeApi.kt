@@ -9,6 +9,7 @@ import com.vineyard.editoraPRO.app.domain.vision.SamPromptOptions
 
 /**
  * Raw host primitives contract exposed to the QuickJS JavaScript runtime.
+ * All media, canvas, shader, vision, and audio methods are 100% dynamic and resolve on the fly.
  */
 interface NativeRuntimeApi {
     fun getCanvas(key: String, width: Int, height: Int): String
@@ -30,6 +31,17 @@ interface NativeRuntimeApi {
     suspend fun getSamMask(clipIndexOrHandle: Any?, width: Int, height: Int, promptOpts: SamPromptOptions): MaskResult
     suspend fun segmentSam(clipIndexOrHandle: Any?, width: Int, height: Int, promptOpts: SamPromptOptions, feather: Float, hardEdge: Boolean, threshold: Float): String
     fun chromaKey(clipIndexOrHandle: Any?, width: Int, height: Int, targetRgb: List<Int>, tolerance: Float, feather: Float): String
+
+    // ---- Dynamic On-The-Fly Audio APIs ----
     fun extractAudio(clipIndex: Int): PcmAudioBuffer?
+    suspend fun extractAudioRange(clipIndex: Int, startSec: Float, endSec: Float): PcmAudioBuffer?
+
+    fun extractReferenceAudio(): PcmAudioBuffer?
+    suspend fun extractReferenceAudioRange(startSec: Float, endSec: Float): PcmAudioBuffer?
+
+    fun extractCustomAudio(): PcmAudioBuffer?
+    suspend fun extractCustomAudioRange(startSec: Float, endSec: Float): PcmAudioBuffer?
+
+    fun sliceAudio(buffer: PcmAudioBuffer, startSec: Float, endSec: Float): PcmAudioBuffer
     fun setAudioBuffer(buffer: PcmAudioBuffer?)
 }
