@@ -25,17 +25,19 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import kotlin.math.abs
 import kotlin.math.roundToInt
 
 /**
  * Background Foreground Service keeping video export, still image export, and smooth
  * preview proxy generation running reliably while minimized or switching apps.
  * Displays live frame/ETA progress notifications with a direct Stop action and holds
- * a PARTIAL_WAKE_LOCK during active rendering.
+ * a PARTIAL_WAKE_LOCK during active rendering to prevent device deep sleep.
  */
 class ExportForegroundService : Service() {
 
-    private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+    private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
     private var collectorJob: Job? = null
     private var wakeLock: PowerManager.WakeLock? = null
     private var lastNotificationUpdateMs: Long = 0L
@@ -77,12 +79,17 @@ class ExportForegroundService : Service() {
                         sawRunningState = true
                         val now = SystemClock.elapsedRealtime()
                         val pct = (st.progress * 100f).roundToInt().coerceIn(0, 100)
-                        val shouldUpdate = (now - lastNotificationUpdateMs >= 350L) ||
-                            kotlin.math.abs(pct - lastNotifiedProgressPct) >= 3
+                        val isMilestone = pct == 0 || pct == 100 || abs(pct - lastNotifiedProgressPct) >= 5
+                        val isThrottledInterval = (now - lastNotificationUpdateMs) >= 500L
+                        val shouldUpdate = isMilestone || isThrottledInterval
+
                         if (shouldUpdate) {
                             lastNotificationUpdateMs = now
                             lastNotifiedProgressPct = pct
-                            postNotification(ONGOING_NOTIFICATION_ID, buildProgressNotification(st))
+                            val notification = buildProgressNotification(st)
+                            withContext(Dispatchers.IO) {
+                                postNotification(ONGOING_NOTIFICATION_ID, notification)
+                            }
                         }
                     } else if (sawRunningState) {
                         stopForegroundAndSelf()
