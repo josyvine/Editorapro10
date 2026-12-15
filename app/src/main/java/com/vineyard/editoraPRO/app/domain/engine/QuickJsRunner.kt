@@ -2,6 +2,7 @@ package com.vineyard.editoraPRO.app.domain.engine
 
 import android.graphics.Bitmap
 import android.media.MediaMetadataRetriever
+import android.os.Process
 import com.dokar.quickjs.QuickJs
 import com.dokar.quickjs.binding.asyncFunction
 import com.dokar.quickjs.binding.define
@@ -11,8 +12,10 @@ import com.vineyard.editoraPRO.app.data.model.DetectedBox
 import com.vineyard.editoraPRO.app.data.model.EditPlanSegment
 import com.vineyard.editoraPRO.app.data.model.MaskCorrectionPin
 import com.vineyard.editoraPRO.app.data.model.PcmAudioBuffer
+import com.vineyard.editoraPRO.app.domain.media.BeatDetector
 import com.vineyard.editoraPRO.app.domain.media.FrameExtractor
 import com.vineyard.editoraPRO.app.domain.media.FramePixelStats
+import com.vineyard.editoraPRO.app.domain.media.SequentialVideoFrameReader
 import com.vineyard.editoraPRO.app.domain.vision.MaskResult
 import com.vineyard.editoraPRO.app.domain.vision.SamPointPrompt
 import com.vineyard.editoraPRO.app.domain.vision.SamPromptOptions
@@ -27,6 +30,7 @@ import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
+import java.io.File
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.util.concurrent.ConcurrentHashMap
@@ -51,8 +55,8 @@ data class RawMaskSourceSnapshot(
 
 /**
  * Native JavaScript Execution Bridge powered by QuickJS (io.github.dokar3:quickjs-kt-android).
- * Hosts Canvas2D buffers, OpenGL ES 3.0 shaders, MediaPipe + EdgeSAM segmentation, and clip media frames.
- * Automatically injects active user mask correction pins into segmentSam/segmentMediaPipe based on current frame timestamp.
+ * Hosts Canvas2D buffers, OpenGL ES 3.0 shaders, MediaPipe + EdgeSAM segmentation, clip media frames,
+ * and on-the-fly unlimited-duration audio extraction/trimming across clips, reference video, and custom audio.
  */
 class QuickJsRunner(
     private val smartSegmenter: SmartSegmenter,
@@ -80,10 +84,12 @@ class QuickJsRunner(
     private var lastClipSignatures: List<String> = emptyList()
     private val imageCache = ConcurrentHashMap<Int, Bitmap>()
     private val retrieverCache = ConcurrentHashMap<Int, MediaMetadataRetriever>()
+    private val sequentialReaderCache = ConcurrentHashMap<Int, SequentialVideoFrameReader>()
     private val clipSeekTimes = ConcurrentHashMap<Int, Float>()
     private val surfaceIsImage = ConcurrentHashMap<String, Boolean>()
     private val frameRingKeys = ArrayDeque<String>()
     private val frameRingLock = Any()
+    private val seqReaderLock = Any()
     private val rawSourceLock = Any()
     private val pendingAsyncEvals = ConcurrentHashMap<Int, CompletableDeferred<Unit>>()
     private val asyncEvalSeq = AtomicInteger(1)
@@ -92,6 +98,21 @@ class QuickJsRunner(
 
     private var lastRawMaskBitmap: Bitmap? = null
     private var lastRawMaskTimeSec: Float = -1f
+
+    @Volatile
+    private var refAudioFile: File? = null
+
+    @Volatile
+    private var refAudioBuffer: PcmAudioBuffer? = null
+
+    @Volatile
+    private var customAudioFile: File? = null
+
+    @Volatile
+    private var customAudioBuffer: PcmAudioBuffer? = null
+
+    @Volatile
+    private var isExportMode: Boolean = false
 
     @Volatile
     private var isRenderingFrame: Boolean = false
@@ -122,6 +143,41 @@ class QuickJsRunner(
 
     fun setActiveMaskPins(pins: List<MaskCorrectionPin>) {
         activeMaskPins = pins.toList()
+    }
+
+    fun setReferenceAudioSource(file: File?, buffer: PcmAudioBuffer?) {
+        refAudioFile = file
+        refAudioBuffer = buffer
+    }
+
+    fun setCustomAudioSource(file: File?, buffer: PcmAudioBuffer?) {
+        customAudioFile = file
+        customAudioBuffer = buffer
+    }
+
+    fun setExportMode(enabled: Boolean) {
+        isExportMode = enabled
+        jsExecutor.execute {
+            runCatching {
+                Process.setThreadPriority(
+                    if (enabled) Process.THREAD_PRIORITY_DISPLAY else Process.THREAD_PRIORITY_DEFAULT
+                )
+            }
+            if (!enabled) {
+                releaseSequentialReaders()
+            }
+        }
+    }
+
+    private fun releaseSequentialReaders() {
+        synchronized(seqReaderLock) {
+            sequentialReaderCache.values.forEach { reader ->
+                synchronized(reader) {
+                    runCatching { reader.release() }
+                }
+            }
+            sequentialReaderCache.clear()
+        }
     }
 
     fun clearMasksOnly() {
@@ -435,11 +491,24 @@ class QuickJsRunner(
                 )
             }
             function("extractAudio") { args ->
-                val clipIdx = parseClipIndex(str(args, 0)) ?: return@function null
-                val clip = clipsList.getOrNull(clipIdx)
-                if (clip != null && clip.hasAudio && clip.audioBuffer != null) {
-                    mapOf("__audioClipIdx" to clipIdx, "duration" to clip.audioDurationSec.toDouble(), "sampleRate" to clip.audioBuffer.sampleRate)
-                } else null
+                val rawTarget = str(args, 0).lowercase()
+                when (rawTarget) {
+                    "ref", "reference" -> audioBufferToJsMap(refAudioBuffer, null)
+                    "custom", "music" -> audioBufferToJsMap(customAudioBuffer, null)
+                    else -> {
+                        val clipIdx = parseClipIndex(str(args, 0)) ?: return@function null
+                        val clip = clipsList.getOrNull(clipIdx)
+                        if (clip != null && clip.hasAudio && clip.audioBuffer != null) {
+                            audioBufferToJsMap(clip.audioBuffer, clipIdx)
+                        } else null
+                    }
+                }
+            }
+            function("extractReferenceAudio") { _ ->
+                audioBufferToJsMap(refAudioBuffer, null)
+            }
+            function("extractCustomAudio") { _ ->
+                audioBufferToJsMap(customAudioBuffer, null)
             }
             function("clearAudioBuffer") { _ -> aiGeneratedAudioBuffer = null; null }
             function("setAudioFromClip") { args ->
@@ -528,6 +597,31 @@ class QuickJsRunner(
                 val hardEdge = (args.getOrNull(5) as? Boolean) ?: false
                 val threshold = num(args, 6, 0.5f)
                 segmentSam(str(args, 0), num(args, 1, 2f).toInt(), num(args, 2, 2f).toInt(), promptOpts, feather, hardEdge, threshold)
+            }
+            asyncFunction("extractAudioRange") { args ->
+                val rawHandle = str(args, 0)
+                val startSec = num(args, 1, 0f)
+                val endSec = num(args, 2, -1f)
+                val lower = rawHandle.lowercase()
+                val buf = when (lower) {
+                    "ref", "reference" -> extractReferenceAudioRange(startSec, endSec)
+                    "custom", "music" -> extractCustomAudioRange(startSec, endSec)
+                    else -> {
+                        val clipIdx = parseClipIndex(rawHandle)
+                        if (clipIdx != null) extractAudioRange(clipIdx, startSec, endSec) else null
+                    }
+                }
+                audioBufferToJsMap(buf, null)
+            }
+            asyncFunction("extractReferenceAudioRange") { args ->
+                val startSec = num(args, 0, 0f)
+                val endSec = num(args, 1, -1f)
+                audioBufferToJsMap(extractReferenceAudioRange(startSec, endSec), null)
+            }
+            asyncFunction("extractCustomAudioRange") { args ->
+                val startSec = num(args, 0, 0f)
+                val endSec = num(args, 1, -1f)
+                audioBufferToJsMap(extractCustomAudioRange(startSec, endSec), null)
             }
         }
     }
@@ -627,7 +721,7 @@ class QuickJsRunner(
                   duration: ${c.durationSec},
                   durationSec: ${c.durationSec},
                   hasAudio: ${c.hasAudio},
-                  audioDuration: ${c.audioDurationSec}
+                  audioDuration: ${c.effectiveAudioDurationSec}
                 }"""
             }.joinToString(",\n")
 
@@ -720,6 +814,12 @@ class QuickJsRunner(
                 ctx.chromaKey = runtime.chromaKey;
                 ctx.seekClip = runtime.seekClip;
                 ctx.extractAudio = runtime.extractAudio;
+                ctx.extractAudioRange = runtime.extractAudioRange;
+                ctx.extractReferenceAudio = runtime.extractReferenceAudio;
+                ctx.extractReferenceAudioRange = runtime.extractReferenceAudioRange;
+                ctx.extractCustomAudio = runtime.extractCustomAudio;
+                ctx.extractCustomAudioRange = runtime.extractCustomAudioRange;
+                ctx.sliceAudioBuffer = runtime.sliceAudioBuffer;
 
                 const fnStr = fn.toString();
                 const match = fnStr.slice(0, 320).match(/\(([^)]*)\)/);
@@ -921,6 +1021,7 @@ class QuickJsRunner(
             lastClipSignatures = newSigs
         }
         clipsList = clips
+        releaseSequentialReaders()
         retrieverCache.values.forEach { runCatching { it.release() } }
         retrieverCache.clear()
         imageCache.values.forEach { if (!it.isRecycled) it.recycle() }
@@ -936,7 +1037,7 @@ class QuickJsRunner(
         val clipIdx = parts[0].toIntOrNull() ?: return null
         if (parts[1] == "img") return clipIdx to 0f
         val qTick = parts[1].toIntOrNull() ?: return null
-        return clipIdx to (qTick / 24f)
+        return clipIdx to (qTick / 60f)
     }
 
     private fun nextCutoutHandle(prefix: String, safeW: Int, safeH: Int): String {
@@ -1002,7 +1103,7 @@ class QuickJsRunner(
             clipIdx = parseClipIndex(raw) ?: return null
             t = clipSeekTimes[clipIdx] ?: if (isRenderingFrame) currentRenderTSec else 0f
             val isImg = clipsList.getOrNull(clipIdx)?.isImage == true
-            key = if (isImg) "__frame_${clipIdx}_img" else "__frame_${clipIdx}_${(t * 24f).roundToInt()}"
+            key = if (isImg) "__frame_${clipIdx}_img" else "__frame_${clipIdx}_${(t * 60f).roundToInt()}"
         }
         synchronized(frameRingLock) {
             if (c2d.getBitmap(key)?.let { !it.isRecycled } == true) return key
@@ -1046,6 +1147,24 @@ class QuickJsRunner(
             return decoded
         }
 
+        if (isExportMode) {
+            val reader = synchronized(seqReaderLock) {
+                if (isExportMode) {
+                    sequentialReaderCache.getOrPut(clipIndex) {
+                        SequentialVideoFrameReader(clip.localFile, clip.durationSec, maxEdge)
+                    }
+                } else {
+                    null
+                }
+            }
+            if (reader != null) {
+                val seqBmp = synchronized(reader) {
+                    if (isExportMode) reader.readFrameAt(timeSec) else null
+                }
+                if (seqBmp != null) return seqBmp
+            }
+        }
+
         val retriever = retrieverCache.getOrPut(clipIndex) {
             MediaMetadataRetriever().apply { setDataSource(clip.localFile.absolutePath) }
         }
@@ -1078,7 +1197,7 @@ class QuickJsRunner(
         val ringKey = if (isImg) {
             "__frame_${clipIndex}_img"
         } else {
-            val qTick = (timeSec * 24f).roundToInt()
+            val qTick = (timeSec * 60f).roundToInt()
             "__frame_${clipIndex}_$qTick"
         }
         synchronized(frameRingLock) {
@@ -1390,8 +1509,103 @@ class QuickJsRunner(
 
     override fun extractAudio(clipIndex: Int): PcmAudioBuffer? = clipsList.getOrNull(clipIndex)?.audioBuffer
 
+    override suspend fun extractAudioRange(clipIndex: Int, startSec: Float, endSec: Float): PcmAudioBuffer? {
+        val clip = clipsList.getOrNull(clipIndex) ?: return null
+        if (!clip.hasAudio) return null
+        val resolvedEnd = if (endSec < 0f || endSec.isInfinite()) {
+            clip.effectiveAudioDurationSec.takeIf { it > 0f } ?: clip.durationSec
+        } else {
+            endSec
+        }
+        if (resolvedEnd <= startSec) return null
+        val cached = clip.audioBuffer
+        if (cached != null && startSec < cached.durationSec && resolvedEnd <= cached.durationSec + 0.25f) {
+            return cached.slice(startSec, resolvedEnd)
+        }
+        return BeatDetector.decodeAudioRangeFromFile(clip.localFile, startSec, resolvedEnd)
+    }
+
+    override fun extractReferenceAudio(): PcmAudioBuffer? = refAudioBuffer
+
+    override suspend fun extractReferenceAudioRange(startSec: Float, endSec: Float): PcmAudioBuffer? {
+        val cached = refAudioBuffer
+        val file = refAudioFile
+        val maxDur = cached?.durationSec ?: file?.let { BeatDetector.probeAudioDurationSec(it) } ?: 0f
+        val resolvedEnd = if (endSec < 0f || endSec.isInfinite()) maxDur else endSec
+        if (resolvedEnd <= startSec) return null
+        if (cached != null && startSec < cached.durationSec && resolvedEnd <= cached.durationSec + 0.25f) {
+            return cached.slice(startSec, resolvedEnd)
+        }
+        return file?.let { BeatDetector.decodeAudioRangeFromFile(it, startSec, resolvedEnd) }
+    }
+
+    override fun extractCustomAudio(): PcmAudioBuffer? = customAudioBuffer
+
+    override suspend fun extractCustomAudioRange(startSec: Float, endSec: Float): PcmAudioBuffer? {
+        val cached = customAudioBuffer
+        val file = customAudioFile
+        val maxDur = cached?.durationSec ?: file?.let { BeatDetector.probeAudioDurationSec(it) } ?: 0f
+        val resolvedEnd = if (endSec < 0f || endSec.isInfinite()) maxDur else endSec
+        if (resolvedEnd <= startSec) return null
+        if (cached != null && startSec < cached.durationSec && resolvedEnd <= cached.durationSec + 0.25f) {
+            return cached.slice(startSec, resolvedEnd)
+        }
+        return file?.let { BeatDetector.decodeAudioRangeFromFile(it, startSec, resolvedEnd) }
+    }
+
+    override fun sliceAudio(buffer: PcmAudioBuffer, startSec: Float, endSec: Float): PcmAudioBuffer {
+        val resolvedEnd = if (endSec < 0f || endSec.isInfinite()) buffer.durationSec else endSec
+        return buffer.slice(startSec, resolvedEnd)
+    }
+
     override fun setAudioBuffer(buffer: PcmAudioBuffer?) {
         aiGeneratedAudioBuffer = buffer
+    }
+
+    private fun audioBufferToJsMap(buf: PcmAudioBuffer?, clipIdx: Int?): Map<String, Any>? {
+        if (buf == null) return null
+        val ch = buf.channels.coerceAtLeast(1)
+        val inFrames = buf.samples.size / ch
+        if (inFrames <= 0) return null
+
+        val outBytes: ByteArray
+        val outSr: Int
+        val outCh: Int
+
+        if (buf.samples.size <= 16_000_000) {
+            outBytes = floatArrayToBytes(buf.samples)
+            outSr = buf.sampleRate
+            outCh = ch
+        } else if (inFrames <= 16_000_000) {
+            // Downmix to mono at original full sample rate to prevent OOM on long tracks while preserving sample accuracy
+            val mono = FloatArray(inFrames)
+            for (i in 0 until inFrames) {
+                mono[i] = buf.samples[i * ch]
+            }
+            outBytes = floatArrayToBytes(mono)
+            outSr = buf.sampleRate
+            outCh = 1
+        } else {
+            // Very long tracks (>6 minutes): downsample mono safely for full-track JS inspection
+            val maxFrames = 14_000_000
+            val step = ((inFrames + maxFrames - 1) / maxFrames).coerceAtLeast(1)
+            val outFrames = (inFrames + step - 1) / step
+            val mono = FloatArray(outFrames)
+            for (i in 0 until outFrames) {
+                mono[i] = buf.samples[(i * step) * ch]
+            }
+            outBytes = floatArrayToBytes(mono)
+            outSr = (buf.sampleRate / step).coerceAtLeast(8000)
+            outCh = 1
+        }
+
+        return buildMap {
+            if (clipIdx != null) put("__audioClipIdx", clipIdx)
+            put("duration", buf.durationSec.toDouble())
+            put("sampleRate", outSr)
+            put("channels", outCh)
+            put("bytes", outBytes)
+        }
     }
 
     private fun parsePromptOpts(raw: Any?): SamPromptOptions {
@@ -1449,6 +1663,7 @@ class QuickJsRunner(
         pendingAsyncEvals.values.forEach { it.cancel() }
         pendingAsyncEvals.clear()
         clearRawMaskSource()
+        releaseSequentialReaders()
         jsExecutor.execute {
             runCatching { qjs?.close() }
             qjs = null
