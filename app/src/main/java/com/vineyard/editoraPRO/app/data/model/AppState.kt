@@ -94,6 +94,7 @@ data class AppState(
     val outputMode: OutputMode = OutputMode.VIDEO,
     val targetImageFormat: ImageExportFormat = ImageExportFormat.PNG,
     val userClips: List<ClipAsset> = emptyList(),
+    val isOptionsPromptExpanded: Boolean = true,
     val customAudioName: String = "",
     val customAudioDurationSec: Float = 0f,
     val customAudioBeats: List<Double> = emptyList(),
@@ -148,6 +149,7 @@ data class AppState(
     val exportEtaText: String = "",
     val cachedRenderedMp4File: File? = null,
     val isFastDownloadSaving: Boolean = false,
+    val isIgnoringBatteryOptimizations: Boolean = true,
 
     // AdMob Rewarded Watermark & Clean Export Credits
     val cleanExportCredits: Int = 0,
