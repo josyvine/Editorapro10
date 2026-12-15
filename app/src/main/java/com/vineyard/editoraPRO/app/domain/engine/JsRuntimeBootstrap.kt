@@ -3,6 +3,7 @@ package com.vineyard.editoraPRO.app.domain.engine
 /**
  * Pure JavaScript Canvas2D proxy, ImageData/Gradient wrappers, OfflineAudioContext shim,
  * and `runtime` object bindings executed inside QuickJS.
+ * All media, canvas, shader, vision, and audio APIs are 100% dynamic and resolve on the fly.
  */
 object JsRuntimeBootstrap {
 
@@ -73,6 +74,58 @@ object JsRuntimeBootstrap {
               __gradId: id,
               addColorStop: function(offset, color) {
                 __host.gradAddStop(id, Number(offset) || 0, String(color || "#000"));
+              }
+            };
+          }
+
+          function _makeAudioBuffer(res) {
+            if (!res) return null;
+            const sr = (res && res.sampleRate) || 44100;
+            const ch = Math.max(1, (res && res.channels) || 1);
+            const dur = Number((res && res.duration) || 0);
+            const rawFloats = _toFloat32((res && (res.bytes || res.samples)) || null);
+            const totalFrames = ch > 0 ? ((rawFloats.length / ch) | 0) : rawFloats.length;
+
+            const ch0 = new Float32Array(totalFrames);
+            for (let i = 0; i < totalFrames; i++) {
+              ch0[i] = rawFloats[i * ch] || 0;
+            }
+            const channelsList = [ch0];
+            if (ch > 1) {
+              const ch1 = new Float32Array(totalFrames);
+              for (let i = 0; i < totalFrames; i++) {
+                ch1[i] = rawFloats[i * ch + 1] || 0;
+              }
+              channelsList.push(ch1);
+            }
+
+            return {
+              __isAudioBuffer: true,
+              __audioClipIdx: typeof res.__audioClipIdx === "number" ? res.__audioClipIdx : undefined,
+              sampleRate: sr,
+              numberOfChannels: ch,
+              length: totalFrames,
+              duration: dur > 0 ? dur : (totalFrames / Math.max(1, sr)),
+              _channels: channelsList,
+              _rawInterleaved: rawFloats,
+              getChannelData: function(c) {
+                return channelsList[c | 0] || ch0;
+              },
+              slice: function(startSec, endSec) {
+                const sT = Math.max(0, Number(startSec) || 0);
+                const maxDur = dur > 0 ? dur : (totalFrames / Math.max(1, sr));
+                const eT = Math.max(sT, endSec !== undefined ? Number(endSec) : maxDur);
+                const sIdx = Math.min(totalFrames, Math.floor(sT * sr));
+                const eIdx = Math.min(totalFrames, Math.ceil(eT * sr));
+                const subFrames = Math.max(0, eIdx - sIdx);
+                const subFloats = new Float32Array(subFrames * ch);
+                subFloats.set(rawFloats.subarray(sIdx * ch, eIdx * ch));
+                return _makeAudioBuffer({
+                  sampleRate: sr,
+                  channels: ch,
+                  duration: subFrames / Math.max(1, sr),
+                  bytes: subFloats.buffer
+                });
               }
             };
           }
@@ -387,22 +440,97 @@ object JsRuntimeBootstrap {
               );
               return _wrapCanvasHandle(resH);
             },
-            extractAudio: function(clip) {
-              return __host.extractAudio(_toHandle(clip));
+
+            // Dynamic on-the-fly audio extraction & range trimming for clips
+            extractAudio: function(clip, startSec, endSec) {
+              const h = _toHandle(clip);
+              if (startSec !== undefined || endSec !== undefined) {
+                return (async function() {
+                  const s = Number(startSec) || 0;
+                  const e = endSec !== undefined ? Number(endSec) : -1;
+                  const res = await __hostAsync.extractAudioRange(h, s, e);
+                  return _makeAudioBuffer(res);
+                })();
+              }
+              const res = __host.extractAudio(h);
+              return _makeAudioBuffer(res);
             },
+            extractAudioRange: async function(clip, startSec, endSec) {
+              const h = _toHandle(clip);
+              const s = Number(startSec) || 0;
+              const e = endSec !== undefined ? Number(endSec) : -1;
+              const res = await __hostAsync.extractAudioRange(h, s, e);
+              return _makeAudioBuffer(res);
+            },
+
+            // Dynamic on-the-fly audio extraction & range trimming for Step 1 Reference Video
+            extractReferenceAudio: function(startSec, endSec) {
+              if (startSec !== undefined || endSec !== undefined) {
+                return (async function() {
+                  const s = Number(startSec) || 0;
+                  const e = endSec !== undefined ? Number(endSec) : -1;
+                  const res = await __hostAsync.extractReferenceAudioRange(s, e);
+                  return _makeAudioBuffer(res);
+                })();
+              }
+              const res = __host.extractReferenceAudio();
+              return _makeAudioBuffer(res);
+            },
+            extractReferenceAudioRange: async function(startSec, endSec) {
+              const s = Number(startSec) || 0;
+              const e = endSec !== undefined ? Number(endSec) : -1;
+              const res = await __hostAsync.extractReferenceAudioRange(s, e);
+              return _makeAudioBuffer(res);
+            },
+
+            // Dynamic on-the-fly audio extraction & range trimming for Step 2A Custom Attached Music/Audio
+            extractCustomAudio: function(startSec, endSec) {
+              if (startSec !== undefined || endSec !== undefined) {
+                return (async function() {
+                  const s = Number(startSec) || 0;
+                  const e = endSec !== undefined ? Number(endSec) : -1;
+                  const res = await __hostAsync.extractCustomAudioRange(s, e);
+                  return _makeAudioBuffer(res);
+                })();
+              }
+              const res = __host.extractCustomAudio();
+              return _makeAudioBuffer(res);
+            },
+            extractCustomAudioRange: async function(startSec, endSec) {
+              const s = Number(startSec) || 0;
+              const e = endSec !== undefined ? Number(endSec) : -1;
+              const res = await __hostAsync.extractCustomAudioRange(s, e);
+              return _makeAudioBuffer(res);
+            },
+
+            // Sub-second in-memory audio buffer slicing helper for JS
+            sliceAudioBuffer: function(buf, startSec, endSec) {
+              if (!buf) return null;
+              if (typeof buf.slice === "function") {
+                return buf.slice(startSec, endSec);
+              }
+              return _makeAudioBuffer(buf);
+            },
+
             setAudioBuffer: function(buf) {
               if (!buf) {
                 __host.clearAudioBuffer();
                 return;
               }
-              if (typeof buf.__audioClipIdx === "number") {
-                __host.setAudioFromClip(buf.__audioClipIdx | 0);
+              if (buf._rawInterleaved && buf._rawInterleaved.length > 0) {
+                const u8 = _toInt8(buf._rawInterleaved);
+                __host.setAudioSamples(u8, buf.sampleRate | 0, buf.numberOfChannels | 0);
                 return;
               }
               if (buf._channels && buf._channels.length > 0) {
                 const ch0 = buf._channels[0];
                 const u8 = _toInt8(ch0);
                 __host.setAudioSamples(u8, buf.sampleRate | 0, 1);
+                return;
+              }
+              if (typeof buf.__audioClipIdx === "number") {
+                __host.setAudioFromClip(buf.__audioClipIdx | 0);
+                return;
               }
             }
           };
@@ -469,7 +597,22 @@ object JsRuntimeBootstrap {
                   duration: arr.length / (s || sr),
                   numberOfChannels: ch || 1,
                   _channels: [arr],
-                  getChannelData: () => arr
+                  _rawInterleaved: arr,
+                  getChannelData: () => arr,
+                  slice: function(startSec, endSec) {
+                    const sT = Math.max(0, Number(startSec) || 0);
+                    const dur = arr.length / (s || sr);
+                    const eT = Math.max(sT, endSec !== undefined ? Number(endSec) : dur);
+                    const sIdx = Math.min(arr.length, Math.floor(sT * (s || sr)));
+                    const eIdx = Math.min(arr.length, Math.ceil(eT * (s || sr)));
+                    const sub = arr.slice(sIdx, eIdx);
+                    return _makeAudioBuffer({
+                      sampleRate: s || sr,
+                      channels: 1,
+                      duration: sub.length / (s || sr),
+                      bytes: sub.buffer
+                    });
+                  }
                 };
               },
               createGain: function() {
@@ -596,6 +739,7 @@ object JsRuntimeBootstrap {
                   duration: len / sr,
                   numberOfChannels: 1,
                   _channels: bufData,
+                  _rawInterleaved: bufData[0],
                   getChannelData: () => bufData[0]
                 };
               }
