@@ -49,6 +49,7 @@ import com.vineyard.editoraPRO.app.data.model.TrackingExportFormatter
 import com.vineyard.editoraPRO.app.data.model.UsageStage
 import com.vineyard.editoraPRO.app.data.remote.ModelPricingCatalog
 import com.vineyard.editoraPRO.app.domain.engine.ExternalStudioScriptHelper
+import com.vineyard.editoraPRO.app.domain.export.BackgroundOptimizationHelper
 import com.vineyard.editoraPRO.app.domain.export.BackgroundTaskKind
 import com.vineyard.editoraPRO.app.domain.export.PreviewProxyRenderer
 import com.vineyard.editoraPRO.app.domain.export.WatermarkOverlayHelper
@@ -88,6 +89,7 @@ import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 import java.util.UUID
+import java.util.concurrent.atomic.AtomicLong
 import java.util.zip.ZipInputStream
 import kotlin.math.ceil
 import kotlin.math.max
@@ -123,6 +125,7 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
     val uiState: StateFlow<AppState> = _uiState.asStateFlow()
 
     private var refAudioBuffer: PcmAudioBuffer? = null
+    private var customAudioFile: File? = null
     private var customAudioBuffer: PcmAudioBuffer? = null
     private var activeStageJob: Job? = null
     private var trackingJob: Job? = null
@@ -165,6 +168,7 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
             thinkingLevel = prefs.getThinkingLevel(),
             apiKeys = keys,
             isApiKeysExpanded = prefs.isApiKeysExpanded(defaultWhenUnset = keys.isEmpty()),
+            isOptionsPromptExpanded = prefs.isOptionsPromptExpanded(defaultWhenUnset = true),
             cycleIdx = prefs.getCycleIndex(provider),
             models = prefs.getModels(provider),
             selectedModel = prefs.getSelectedModel(provider),
@@ -181,7 +185,8 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
             customVideoModelInfo = customVideoInfo,
             isQrGenerationEnabled = qrEnabled,
             savedQrEntries = savedQrs,
-            cleanExportCredits = cleanCredits
+            cleanExportCredits = cleanCredits,
+            isIgnoringBatteryOptimizations = BackgroundOptimizationHelper.isIgnoringBatteryOptimizations(app)
         )
         return if (recoveredCrash != null) {
             base.copy(
@@ -290,6 +295,23 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
 
     fun setStep2SubStep(subStep: Int) {
         _uiState.update { it.copy(step2SubStep = subStep.coerceIn(1, 2)) }
+    }
+
+    fun setOptionsPromptExpanded(expanded: Boolean) {
+        prefs.setOptionsPromptExpanded(expanded)
+        _uiState.update { it.copy(isOptionsPromptExpanded = expanded) }
+    }
+
+    fun toggleOptionsPromptExpanded() {
+        setOptionsPromptExpanded(!_uiState.value.isOptionsPromptExpanded)
+    }
+
+    fun refreshBatteryOptimizationStatus() {
+        _uiState.update {
+            it.copy(
+                isIgnoringBatteryOptimizations = BackgroundOptimizationHelper.isIgnoringBatteryOptimizations(app)
+            )
+        }
     }
 
     fun setSettingsSubPage(page: Int) {
@@ -1289,7 +1311,8 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                 }
                 appendLog("Loaded reference video: ${nameMime.first} (${"%.2f".format(meta.durationSec)}s, ${meta.width}x${meta.height})")
 
-                val pcm = BeatDetector.decodeAudioFromFile(file, maxDurationSec = 300f)
+                val pcm = BeatDetector.decodeAudioFromFile(file, maxDurationSec = Float.POSITIVE_INFINITY)
+                services.quickJsRunner.setReferenceAudioSource(file, pcm)
                 if (pcm != null) {
                     refAudioBuffer = pcm
                     val beats = BeatDetector.detectAudioBeats(pcm)
@@ -1329,6 +1352,7 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
             cancelTrackingAnalysis()
         }
         refAudioBuffer = null
+        services.quickJsRunner.setReferenceAudioSource(null, null)
         _uiState.update {
             it.copy(
                 refSourceType = ReferenceSourceType.NONE,
@@ -1796,7 +1820,16 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                         appendLog("Inspected user image: ${nameMime.first} (${w}x${h}) → Ready for AI edit.")
                     } else {
                         val meta = FrameExtractor.probeVideoMetadata(file)
-                        val audioBuf = if (meta.hasAudio) BeatDetector.decodeAudioFromFile(file) else null
+                        val audioBuf = if (meta.hasAudio) {
+                            BeatDetector.decodeAudioFromFile(file, maxDurationSec = Float.POSITIVE_INFINITY)
+                        } else {
+                            null
+                        }
+                        val audioDur = if (meta.hasAudio) {
+                            audioBuf?.durationSec ?: BeatDetector.probeAudioDurationSec(file)
+                        } else {
+                            0f
+                        }
                         val (thumb, sheetB64) = InspectionSheetBuilder.buildVideoContactSheet(file, meta.durationSec, meta.width, meta.height)
                         newClips.add(
                             ClipAsset(
@@ -1809,14 +1842,14 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                                 durationSec = meta.durationSec,
                                 width = meta.width,
                                 height = meta.height,
-                                hasAudio = audioBuf != null,
+                                hasAudio = meta.hasAudio || audioBuf != null,
                                 audioBuffer = audioBuf,
-                                audioDurationSec = audioBuf?.durationSec ?: 0f,
+                                audioDurationSec = audioDur,
                                 thumbnail = thumb,
                                 contactSheetBase64 = sheetB64
                             )
                         )
-                        appendLog("Inspected user video: ${nameMime.first} (${"%.2f".format(meta.durationSec)}s, ${meta.width}x${meta.height}, audio=${audioBuf?.let { "%.2f".format(it.durationSec) + "s" } ?: "none"})")
+                        appendLog("Inspected user video: ${nameMime.first} (${"%.2f".format(meta.durationSec)}s, ${meta.width}x${meta.height}, audio=${if (audioDur > 0f) "%.2f".format(audioDur) + "s" else "none"})")
                     }
                 } catch (err: Throwable) {
                     appendLog("Media load error: ${err.message}")
@@ -1887,10 +1920,12 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
         viewModelScope.launch {
             try {
                 val (file, nameMime) = FrameExtractor.copyUriToCache(app, uri, "audio")
-                val pcm = BeatDetector.decodeAudioFromFile(file, maxDurationSec = 300f)
+                val pcm = BeatDetector.decodeAudioFromFile(file, maxDurationSec = Float.POSITIVE_INFINITY)
                     ?: throw IllegalStateException("No playable audio track found.")
                 val beats = BeatDetector.detectAudioBeats(pcm)
+                customAudioFile = file
                 customAudioBuffer = pcm
+                services.quickJsRunner.setCustomAudioSource(file, pcm)
                 _uiState.update {
                     it.copy(
                         customAudioName = nameMime.first,
@@ -1908,7 +1943,9 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     fun clearCustomAudio() {
+        customAudioFile = null
         customAudioBuffer = null
+        services.quickJsRunner.setCustomAudioSource(null, null)
         _uiState.update {
             it.copy(customAudioName = "", customAudioDurationSec = 0f, customAudioBeats = emptyList())
         }
@@ -2144,6 +2181,7 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
             userPrompt = cur.extraNotes.trim(),
             clips = cur.userClips,
             refLoadedInApp = cur.refFile != null,
+            refHasAudio = refAudioBuffer != null,
             refName = cur.refName,
             refDurationSec = cur.refDurationSec,
             refWidth = cur.refWidth,
@@ -2159,7 +2197,7 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
             imageFormat = imgFormat,
             includeQrInstructions = cur.isQrGenerationEnabled
         )
-        appendLog("Built AI Studio Web Prompt Pack (mode=${cur.outputMode.label}, ${cur.userClips.size} aligned clip(s), refAudio=${cur.refFile != null}, refTracked=${refTrack != null}, clipTracked=${clipTrackings.size}, qrInstr=${cur.isQrGenerationEnabled}).")
+        appendLog("Built AI Studio Web Prompt Pack (mode=${cur.outputMode.label}, ${cur.userClips.size} aligned clip(s), refAudio=${refAudioBuffer != null}, customAudio=${customAudioBuffer != null}, refTracked=${refTrack != null}, clipTracked=${clipTrackings.size}, qrInstr=${cur.isQrGenerationEnabled}).")
         return pack
     }
 
@@ -2234,6 +2272,8 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                 syncCrashCheckpoint("Stage 2: Offline Validate (${canvasW}x${canvasH})", inProgress = true, forceFlush = true)
                 tracker.setStatus("Initializing QuickJS & validating ${if (isImageMode) "image" else "frames"}...", 0.5f)
 
+                services.quickJsRunner.setReferenceAudioSource(cur.refFile, refAudioBuffer)
+                services.quickJsRunner.setCustomAudioSource(customAudioFile, customAudioBuffer)
                 services.quickJsRunner.setActiveMaskPins(emptyList())
                 services.quickJsRunner.compileAndInitPipeline(
                     pipelineCode = parsed.code,
@@ -2301,7 +2341,7 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                     showToast("Offline image ready (No API)!")
                 } else {
                     tracker.finish("Offline script ready! Tap Next: Render → to preview & export.", true)
-                    appendLog("Offline script ready (${canvasW}x${canvasH}, ${"%.2f".format(durationSec)}s, refAudio=${refAudioBuffer != null}, customAudio=${customAudioBuffer != null}).")
+                    appendLog("Offline script ready (${canvasW}x${canvasH}, ${"%.2f".format(durationSec)}s, refAudio=${refAudioBuffer != null}, customAudio=${customAudioBuffer != null}, scriptAudio=${services.quickJsRunner.aiGeneratedAudioBuffer != null}).")
                     showToast("Offline script ready (No API)!")
                 }
             } catch (e: CancellationException) {
@@ -2372,7 +2412,10 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                         userClipTracking = clipTrackings,
                         outputMode = cur.outputMode,
                         imageFormat = imgFormat,
-                        includeQrInstructions = cur.isQrGenerationEnabled
+                        includeQrInstructions = cur.isQrGenerationEnabled,
+                        refHasAudio = (refAudioBuffer != null),
+                        customAudioName = cur.customAudioName,
+                        customAudioDurationSec = cur.customAudioDurationSec
                     )
                 } else {
                     StagePromptFactory.buildStage2NoRefPrompt(
@@ -2544,6 +2587,8 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                     )
                 }
                 syncCrashCheckpoint("Stage 2: Compile & Validate (${canvasW}x${canvasH})", inProgress = true, forceFlush = true)
+                services.quickJsRunner.setReferenceAudioSource(cur.refFile, refAudioBuffer)
+                services.quickJsRunner.setCustomAudioSource(customAudioFile, customAudioBuffer)
                 services.quickJsRunner.setActiveMaskPins(emptyList())
 
                 val validated = services.quickJsRunner.compileAndValidateTechnical(
@@ -2892,6 +2937,10 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
 
         val pinsSnapshot = st.maskCorrectionPins
         val initialStatus = "Preparing fast playable preview proxy..."
+        val lastStatusEmitMs = AtomicLong(0L)
+        val lastFrameEmitMs = AtomicLong(0L)
+        @Volatile var lastStatusMsg = initialStatus
+
         previewProxyJob = exportCoordinator.launchTask(
             kind = BackgroundTaskKind.PREVIEW_PROXY,
             title = "Building Smooth Preview Proxy",
@@ -2915,6 +2964,7 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                 appendLog("Building fast playable preview proxy (480px @ 15fps, audio=${activeAudio != null}, pins=${pinsSnapshot.size})...")
                 services.quickJsRunner.setActiveMaskPins(pinsSnapshot)
                 services.quickJsRunner.setCaptureRawMaskSnapshot(false)
+                services.quickJsRunner.setExportMode(true)
                 val proxyFile = previewProxyRenderer.buildPreviewProxy(
                     quickJsRunner = services.quickJsRunner,
                     canvasWidth = st.canvasWidth,
@@ -2922,23 +2972,33 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                     durationSec = st.totalDurationSec,
                     audioBuffer = activeAudio,
                     onProgress = { prog, msg ->
-                        _uiState.update { it.copy(previewProxyProgress = prog, previewProxyStatusText = msg) }
-                        exportCoordinator.reportProgress(progress = prog, statusText = msg)
+                        val now = SystemClock.elapsedRealtime()
+                        val msgChanged = msg != lastStatusMsg
+                        if (msgChanged || prog >= 0.99f || (now - lastStatusEmitMs.get()) >= 250L) {
+                            lastStatusMsg = msg
+                            lastStatusEmitMs.set(now)
+                            _uiState.update { it.copy(previewProxyProgress = prog, previewProxyStatusText = msg) }
+                            exportCoordinator.reportProgress(progress = prog, statusText = msg)
+                        }
                     },
                     onFrameProgress = { done, total, etaSec ->
-                        val frameTxt = "Proxy Frame $done / $total"
-                        val etaTxt = formatEtaText(etaSec)
-                        _uiState.update {
-                            it.copy(
-                                exportFrameText = frameTxt,
-                                exportEtaText = etaTxt
+                        val now = SystemClock.elapsedRealtime()
+                        if (done <= 1 || done >= total || (now - lastFrameEmitMs.get()) >= 250L) {
+                            lastFrameEmitMs.set(now)
+                            val frameTxt = "Proxy Frame $done / $total"
+                            val etaTxt = formatEtaText(etaSec)
+                            _uiState.update {
+                                it.copy(
+                                    exportFrameText = frameTxt,
+                                    exportEtaText = etaTxt
+                                )
+                            }
+                            exportCoordinator.reportProgress(
+                                progress = _uiState.value.previewProxyProgress,
+                                frameText = frameTxt,
+                                etaText = etaTxt
                             )
                         }
-                        exportCoordinator.reportProgress(
-                            progress = _uiState.value.previewProxyProgress,
-                            frameText = frameTxt,
-                            etaText = etaTxt
-                        )
                     }
                 )
                 bakedPinIds = pinsSnapshot.map { it.id }
@@ -2983,6 +3043,7 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                 appendLog("Preview proxy error: ${err.message}")
                 showToast("Preview cache failed: ${err.message}")
             } finally {
+                services.quickJsRunner.setExportMode(false)
                 services.quickJsRunner.setCaptureRawMaskSnapshot(true)
                 syncCrashCheckpoint("Idle", inProgress = false, forceFlush = true)
             }
@@ -3447,6 +3508,10 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
         val expectedTotalFrames = ceil(st.totalDurationSec * st.exportFps.coerceIn(10, 60)).toInt().coerceAtLeast(1)
         val initialFrameTxt = "Frame 0 / $expectedTotalFrames"
         val initialEtaTxt = "Calculating..."
+        val lastStatusEmitMs = AtomicLong(0L)
+        val lastFrameEmitMs = AtomicLong(0L)
+        @Volatile var lastStatusMsg = "Preparing hardware encoder..."
+
         exportJob = exportCoordinator.launchTask(
             kind = BackgroundTaskKind.VIDEO_EXPORT,
             title = "Exporting MP4 (${st.canvasWidth}x${st.canvasHeight})",
@@ -3463,7 +3528,8 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                     exportFrameText = initialFrameTxt,
                     exportEtaText = initialEtaTxt,
                     exportedVideoFile = null,
-                    exportedVideoUri = null
+                    exportedVideoUri = null,
+                    isIgnoringBatteryOptimizations = BackgroundOptimizationHelper.isIgnoringBatteryOptimizations(app)
                 )
             }
             syncCrashCheckpoint("Stage 3: Hardware MP4 Export", inProgress = true, forceFlush = true)
@@ -3472,6 +3538,7 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                 appendLog("Starting deterministic hardware MP4 export (${st.canvasWidth}x${st.canvasHeight} @ ${st.exportFps}fps, audio=${activeAudio != null}, pins=${pinsSnapshot.size}, watermark=$withWatermark)...")
                 services.quickJsRunner.setActiveMaskPins(pinsSnapshot)
                 services.quickJsRunner.setCaptureRawMaskSnapshot(false)
+                services.quickJsRunner.setExportMode(true)
                 val res = services.videoExporter.exportVideo(
                     width = st.canvasWidth,
                     height = st.canvasHeight,
@@ -3485,23 +3552,33 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                         }
                     },
                     onProgress = { prog, msg ->
-                        _uiState.update { it.copy(exportProgress = prog, exportStatusText = msg) }
-                        exportCoordinator.reportProgress(progress = prog, statusText = msg)
+                        val now = SystemClock.elapsedRealtime()
+                        val msgChanged = msg != lastStatusMsg
+                        if (msgChanged || prog >= 0.99f || (now - lastStatusEmitMs.get()) >= 250L) {
+                            lastStatusMsg = msg
+                            lastStatusEmitMs.set(now)
+                            _uiState.update { it.copy(exportProgress = prog, exportStatusText = msg) }
+                            exportCoordinator.reportProgress(progress = prog, statusText = msg)
+                        }
                     },
                     onFrameProgress = { done, total, etaSec ->
-                        val frameTxt = "Frame $done / $total"
-                        val etaTxt = formatEtaText(etaSec)
-                        _uiState.update {
-                            it.copy(
-                                exportFrameText = frameTxt,
-                                exportEtaText = etaTxt
+                        val now = SystemClock.elapsedRealtime()
+                        if (done <= 1 || done >= total || (now - lastFrameEmitMs.get()) >= 250L) {
+                            lastFrameEmitMs.set(now)
+                            val frameTxt = "Frame $done / $total"
+                            val etaTxt = formatEtaText(etaSec)
+                            _uiState.update {
+                                it.copy(
+                                    exportFrameText = frameTxt,
+                                    exportEtaText = etaTxt
+                                )
+                            }
+                            exportCoordinator.reportProgress(
+                                progress = _uiState.value.exportProgress,
+                                frameText = frameTxt,
+                                etaText = etaTxt
                             )
                         }
-                        exportCoordinator.reportProgress(
-                            progress = _uiState.value.exportProgress,
-                            frameText = frameTxt,
-                            etaText = etaTxt
-                        )
                     }
                 )
 
@@ -3563,6 +3640,7 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                 appendLog("Export error: ${err.message}")
                 showToast("Export failed: ${err.message}")
             } finally {
+                services.quickJsRunner.setExportMode(false)
                 services.quickJsRunner.setCaptureRawMaskSnapshot(true)
                 syncCrashCheckpoint("Idle", inProgress = false, forceFlush = true)
             }
@@ -3704,7 +3782,7 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
 
     private fun getActiveAudioBuffer(): PcmAudioBuffer? {
         if (!_uiState.value.includeAudioTrack) return null
-        return customAudioBuffer ?: refAudioBuffer ?: services.quickJsRunner.aiGeneratedAudioBuffer
+        return services.quickJsRunner.aiGeneratedAudioBuffer ?: customAudioBuffer ?: refAudioBuffer
     }
 
     private fun computeCanvasSize(aw: Int, ah: Int, maxEdge: Int): Pair<Int, Int> {
