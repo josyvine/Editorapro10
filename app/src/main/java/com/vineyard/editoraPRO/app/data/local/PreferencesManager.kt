@@ -79,6 +79,18 @@ class PreferencesManager(context: Context) {
         prefs.edit().putBoolean(KEY_API_KEYS_EXPANDED, expanded).apply()
     }
 
+    fun isOptionsPromptExpanded(defaultWhenUnset: Boolean = true): Boolean {
+        return if (prefs.contains(KEY_OPTIONS_PROMPT_EXPANDED)) {
+            prefs.getBoolean(KEY_OPTIONS_PROMPT_EXPANDED, defaultWhenUnset)
+        } else {
+            defaultWhenUnset
+        }
+    }
+
+    fun setOptionsPromptExpanded(expanded: Boolean) {
+        prefs.edit().putBoolean(KEY_OPTIONS_PROMPT_EXPANDED, expanded).apply()
+    }
+
     // ---- Clean Export Credits (AdMob Rewarded Watermark Removal) ----
 
     fun getCleanExportCredits(): Int =
@@ -255,6 +267,7 @@ class PreferencesManager(context: Context) {
         private const val KEY_EXPORT_FPS = "avd_export_fps_v1"
         private const val KEY_MAX_CANVAS_EDGE = "avd_max_canvas_edge_v1"
         private const val KEY_API_KEYS_EXPANDED = "avd_api_keys_expanded_v1"
+        private const val KEY_OPTIONS_PROMPT_EXPANDED = "avd_options_prompt_expanded_v1"
         private const val KEY_CLEAN_EXPORT_CREDITS = "avd_clean_export_credits_v1"
         private const val KEY_QR_GENERATION_ENABLED = "avd_qr_generation_enabled_v1"
         private const val KEY_CUSTOM_PRICING = "avd_custom_pricing_v1"
