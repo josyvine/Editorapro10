@@ -14,6 +14,7 @@ import android.media.MediaMuxer
 import android.net.Uri
 import android.os.Build
 import android.os.Environment
+import android.os.Process
 import android.os.SystemClock
 import android.provider.MediaStore
 import android.view.Surface
@@ -43,7 +44,8 @@ data class ExportResult(
 /**
  * Deterministic frame-by-frame Hardware Video Encoder (H.264/AVC via GPU Surface input
  * with automatic YUV420Flexible Image/I420 fallback) and Hardware AAC Audio Encoder muxed via MediaMuxer.
- * Hardened for immediate cooperative cancellation when stopped from notification controls.
+ * Hardened for immediate cooperative cancellation when stopped from notification controls
+ * and elevated priority execution to prevent background throttling.
  */
 class VideoExporter(private val context: Context) {
 
@@ -62,6 +64,11 @@ class VideoExporter(private val context: Context) {
         onFrameProgress: ((frameIndex: Int, totalFrames: Int, etaSec: Long) -> Unit)? = null,
         includeWatermark: Boolean = false
     ): ExportResult = withContext(Dispatchers.Default) {
+        val originalThreadPriority = Process.getThreadPriority(Process.myTid())
+        runCatching {
+            Process.setThreadPriority(Process.THREAD_PRIORITY_DISPLAY)
+        }
+
         val outW = (width and 1.inv()).coerceAtLeast(16)
         val outH = (height and 1.inv()).coerceAtLeast(16)
         val safeFps = fps.coerceIn(2, 60)
@@ -98,6 +105,10 @@ class VideoExporter(private val context: Context) {
                         setInteger(MediaFormat.KEY_BIT_RATE, bitrate)
                         setInteger(MediaFormat.KEY_FRAME_RATE, codecFrameRate)
                         setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 2)
+                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                            // Request realtime encoder priority so vendor drivers don't throttle when backgrounded
+                            setInteger(MediaFormat.KEY_PRIORITY, 0)
+                        }
                     }
                     val enc = MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_VIDEO_AVC).apply {
                         configure(sFmt, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
@@ -130,6 +141,9 @@ class VideoExporter(private val context: Context) {
                     setInteger(MediaFormat.KEY_BIT_RATE, bitrate)
                     setInteger(MediaFormat.KEY_FRAME_RATE, codecFrameRate)
                     setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 2)
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                        runCatching { setInteger(MediaFormat.KEY_PRIORITY, 0) }
+                    }
                 }
                 videoEncoder = MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_VIDEO_AVC).apply {
                     configure(vFmt, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
@@ -318,6 +332,7 @@ class VideoExporter(private val context: Context) {
             onFrameProgress?.invoke(0, totalFrames, -1L)
 
             val loopStartMs = SystemClock.elapsedRealtime()
+            var lastProgressEmitMs = 0L
             val argbPixels = if (surfaceBridge == null) IntArray(outW * outH) else null
 
             for (f in 0 until totalFrames) {
@@ -378,16 +393,20 @@ class VideoExporter(private val context: Context) {
                 }
 
                 val done = f + 1
-                val elapsedMs = (SystemClock.elapsedRealtime() - loopStartMs).coerceAtLeast(1L)
-                val avgMs = elapsedMs.toDouble() / done.toDouble()
-                val etaSec = ((totalFrames - done) * avgMs / 1000.0).roundToInt().toLong().coerceAtLeast(0L)
-                onFrameProgress?.invoke(done, totalFrames, etaSec)
+                val nowMs = SystemClock.elapsedRealtime()
+                if (done == 1 || done == totalFrames || (nowMs - lastProgressEmitMs) >= 180L) {
+                    lastProgressEmitMs = nowMs
+                    val elapsedMs = (nowMs - loopStartMs).coerceAtLeast(1L)
+                    val avgMs = elapsedMs.toDouble() / done.toDouble()
+                    val etaSec = ((totalFrames - done) * avgMs / 1000.0).roundToInt().toLong().coerceAtLeast(0L)
+                    onFrameProgress?.invoke(done, totalFrames, etaSec)
 
-                val pct = 0.08f + (done.toFloat() / totalFrames.toFloat()) * 0.88f
-                onProgress(
-                    pct.coerceIn(0.08f, 0.96f),
-                    "Encoding frame $done/$totalFrames (${"%.1f".format(t)}s / ${"%.1f".format(safeDur)}s)"
-                )
+                    val pct = 0.08f + (done.toFloat() / totalFrames.toFloat()) * 0.88f
+                    onProgress(
+                        pct.coerceIn(0.08f, 0.96f),
+                        "Encoding frame $done/$totalFrames (${"%.1f".format(t)}s / ${"%.1f".format(safeDur)}s)"
+                    )
+                }
             }
 
             // Signal video EOS
@@ -424,6 +443,9 @@ class VideoExporter(private val context: Context) {
             runCatching { if (outFile.exists()) outFile.delete() }
             throw t
         } finally {
+            runCatching {
+                Process.setThreadPriority(originalThreadPriority)
+            }
             runCatching {
                 watermarkBuffer?.let { if (!it.isRecycled) it.recycle() }
                 watermarkBuffer = null
