@@ -17,7 +17,7 @@ import kotlin.math.roundToInt
  * Builds a fast, hardware-encoded playable MP4 preview proxy in app cache so ExoVideoPreview
  * can play back heavy scripts (such as EdgeSAM + multi-pass GLSL) smoothly in real time
  * instead of stalling on live per-frame QuickJS execution.
- * Hardened for immediate cooperative cancellation when stopped from notification controls.
+ * Hardened for immediate cooperative cancellation and hardware sequential frame decoding.
  */
 class PreviewProxyRenderer(
     private val context: Context,
@@ -51,6 +51,7 @@ class PreviewProxyRenderer(
         clearProxyFiles()
 
         quickJsRunner.setDecodeMaxEdge(maxProxyEdge.coerceIn(320, 1080))
+        quickJsRunner.setExportMode(true)
         try {
             coroutineContext.ensureActive()
             val result = videoExporter.exportVideo(
@@ -74,6 +75,7 @@ class PreviewProxyRenderer(
             clearProxyFiles()
             throw ce
         } finally {
+            quickJsRunner.setExportMode(false)
             quickJsRunner.setDecodeMaxEdge(restoreDecodeEdge.coerceIn(320, 1920))
         }
     }
