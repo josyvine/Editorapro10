@@ -96,6 +96,11 @@ object FrameExtractor {
             runCatching { retriever.release() }
         }
 
+        // Secondary fallback to MediaExtractor track headers if retriever returned 0 duration
+        if (durationMs <= 0L) {
+            durationMs = probeMediaExtractorDurationMs(file)
+        }
+
         if (!hasAudio) {
             hasAudio = probeHasAudioTrack(file)
         }
@@ -106,6 +111,26 @@ object FrameExtractor {
             height = height.coerceAtLeast(2),
             hasAudio = hasAudio
         )
+    }
+
+    private fun probeMediaExtractorDurationMs(file: File): Long {
+        val extractor = MediaExtractor()
+        return try {
+            extractor.setDataSource(file.absolutePath)
+            var maxDurUs = 0L
+            for (i in 0 until extractor.trackCount) {
+                val fmt = extractor.getTrackFormat(i)
+                if (fmt.containsKey(MediaFormat.KEY_DURATION)) {
+                    val us = fmt.getLong(MediaFormat.KEY_DURATION)
+                    if (us > maxDurUs) maxDurUs = us
+                }
+            }
+            maxDurUs / 1000L
+        } catch (_: Throwable) {
+            0L
+        } finally {
+            runCatching { extractor.release() }
+        }
     }
 
     private fun probeHasAudioTrack(file: File): Boolean {
