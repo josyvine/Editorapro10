@@ -28,6 +28,7 @@ import androidx.compose.material.icons.outlined.CheckCircle
 import androidx.compose.material.icons.outlined.Movie
 import androidx.compose.material.icons.outlined.PlayCircle
 import androidx.compose.material.icons.outlined.Share
+import androidx.compose.material.icons.outlined.WarningAmber
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Surface
@@ -71,6 +72,8 @@ import com.vineyard.editoraPRO.app.ui.theme.EditoraSuccessGreen
 import com.vineyard.editoraPRO.app.ui.theme.EditoraSurface
 import com.vineyard.editoraPRO.app.ui.theme.EditoraTextMuted
 import com.vineyard.editoraPRO.app.ui.theme.EditoraTextPrimary
+import com.vineyard.editoraPRO.app.ui.theme.EditoraWarn
+import com.vineyard.editoraPRO.app.ui.theme.EditoraWarnText
 
 @Composable
 fun Step3ExportPane(
@@ -101,7 +104,8 @@ fun Step3ExportPane(
     onExportVideoWithWatermark: (Boolean) -> Unit = {},
     onExportImageWithWatermark: (Boolean) -> Unit = {},
     onWatchAdForCleanExports: (Activity, OutputMode?) -> Unit = { _, _ -> },
-    onPreloadRewardedAd: () -> Unit = {}
+    onPreloadRewardedAd: () -> Unit = {},
+    onOptimizeBackgroundExport: () -> Unit = {}
 ) {
     val context = LocalContext.current
     val activity = remember(context) { context.findActivity() }
@@ -368,6 +372,48 @@ fun Step3ExportPane(
                             color = EditoraSuccessGreen,
                             fontSize = 11.5.sp,
                             fontWeight = FontWeight.SemiBold
+                        )
+                    }
+                }
+            }
+
+            // OEM Background CPU Optimization Strip (only shown when OS battery throttling is active)
+            AnimatedVisibility(
+                visible = !isImageMode && state.isRenderReady && !state.isMaskEditActive && !state.isIgnoringBatteryOptimizations
+            ) {
+                Surface(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("battery_optimization_banner"),
+                    shape = RoundedCornerShape(10.dp),
+                    color = EditoraWarn.copy(alpha = 0.10f),
+                    border = BorderStroke(1.dp, EditoraWarn.copy(alpha = 0.35f))
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 10.dp, vertical = 7.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Outlined.WarningAmber,
+                            contentDescription = null,
+                            tint = EditoraWarnText,
+                            modifier = Modifier.size(18.dp)
+                        )
+                        Text(
+                            text = "Battery saver may throttle export speed when minimized.",
+                            color = EditoraWarnText,
+                            fontSize = 11.sp,
+                            lineHeight = 15.sp,
+                            modifier = Modifier.weight(1f)
+                        )
+                        EditoraButton(
+                            text = "Boost Speed",
+                            onClick = onOptimizeBackgroundExport,
+                            tone = EditoraButtonTone.WARN,
+                            testTag = "optimize_background_export_button"
                         )
                     }
                 }
