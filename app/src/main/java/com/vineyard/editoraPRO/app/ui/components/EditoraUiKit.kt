@@ -1,6 +1,7 @@
 package com.vineyard.editoraPRO.app.ui.components
 
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.interaction.MutableInteractionSource
@@ -11,11 +12,15 @@ import androidx.compose.foundation.layout.ColumnScope
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.defaultMinSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.ime
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.relocation.BringIntoViewRequester
+import androidx.compose.foundation.relocation.bringIntoViewRequester
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -27,16 +32,22 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.ripple
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.PathEffect
 import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontWeight
@@ -60,6 +71,7 @@ import com.vineyard.editoraPRO.app.ui.theme.EditoraTextMuted
 import com.vineyard.editoraPRO.app.ui.theme.EditoraTextPrimary
 import com.vineyard.editoraPRO.app.ui.theme.EditoraWarn
 import com.vineyard.editoraPRO.app.ui.theme.EditoraWarnText
+import kotlinx.coroutines.delay
 
 @Composable
 fun EditoraCard(
@@ -88,7 +100,8 @@ fun CardStepHeader(
     title: String,
     pillText: String? = null,
     pillTone: PillTone = PillTone.NEUTRAL,
-    pillTag: String = "card_header_pill"
+    pillTag: String = "card_header_pill",
+    trailingContent: (@Composable () -> Unit)? = null
 ) {
     Row(
         modifier = Modifier.fillMaxWidth(),
@@ -125,13 +138,21 @@ fun CardStepHeader(
                 overflow = TextOverflow.Ellipsis
             )
         }
-        if (pillText != null) {
+        if (pillText != null || trailingContent != null) {
             Spacer(modifier = Modifier.width(8.dp))
-            StatusPill(
-                text = pillText,
-                tone = pillTone,
-                modifier = Modifier.testTag(pillTag)
-            )
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                if (pillText != null) {
+                    StatusPill(
+                        text = pillText,
+                        tone = pillTone,
+                        modifier = Modifier.testTag(pillTag)
+                    )
+                }
+                trailingContent?.invoke()
+            }
         }
     }
 }
@@ -321,6 +342,7 @@ fun EditoraButton(
     }
 }
 
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
 fun EditoraTextField(
     value: String,
@@ -333,6 +355,26 @@ fun EditoraTextField(
     maxLines: Int = if (singleLine) 1 else 6,
     visualTransformation: VisualTransformation = VisualTransformation.None
 ) {
+    val bringIntoViewRequester = remember { BringIntoViewRequester() }
+    var isFocused by remember { mutableStateOf(false) }
+    val density = LocalDensity.current
+    val imeBottomPx = WindowInsets.ime.getBottom(density)
+
+    LaunchedEffect(isFocused, imeBottomPx) {
+        if (isFocused && imeBottomPx > 0) {
+            // Allow IME animation & inset layout resize to settle, then bring entire field cleanly above keyboard
+            delay(80L)
+            bringIntoViewRequester.bringIntoView()
+        }
+    }
+
+    LaunchedEffect(value) {
+        if (isFocused && imeBottomPx > 0) {
+            delay(16L)
+            bringIntoViewRequester.bringIntoView()
+        }
+    }
+
     OutlinedTextField(
         value = value,
         onValueChange = onValueChange,
@@ -361,6 +403,8 @@ fun EditoraTextField(
         ),
         modifier = modifier
             .fillMaxWidth()
+            .bringIntoViewRequester(bringIntoViewRequester)
+            .onFocusChanged { focusState -> isFocused = focusState.isFocused }
             .testTag(testTag)
     )
 }
