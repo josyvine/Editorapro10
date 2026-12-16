@@ -29,6 +29,7 @@ object ExternalStudioScriptHelper {
         userPrompt: String,
         clips: List<ClipAsset>,
         refLoadedInApp: Boolean,
+        refHasAudio: Boolean = refLoadedInApp,
         refName: String,
         refDurationSec: Float,
         refWidth: Int,
@@ -56,7 +57,7 @@ object ExternalStudioScriptHelper {
             clips.mapIndexed { idx, c ->
                 val kind = if (c.isImage) "IMAGE" else "VIDEO"
                 val dur = if (c.isImage) "still" else "${"%.2f".format(c.durationSec)}s"
-                val audioNote = if (c.hasAudio) "hasAudio=true (${"%.2f".format(c.audioDurationSec)}s)" else "hasAudio=false"
+                val audioNote = if (c.hasAudio) "hasAudio=true (${"%.2f".format(c.effectiveAudioDurationSec)}s)" else "hasAudio=false"
                 "  clipIndex=$idx | name=\"${c.name}\" | type=$kind | size=${c.width}x${c.height} | dur=$dur | $audioNote"
             }.joinToString("\n")
         }
@@ -65,10 +66,10 @@ object ExternalStudioScriptHelper {
 
         val refBlock = if (refLoadedInApp) {
             listOfNotNull(
-                "REFERENCE VIDEO TELEMETRY (loaded in app for audio/timing reference: \"$refName\", ${refWidth}x${refHeight}, ${"%.2f".format(refDurationSec)}s):",
+                "REFERENCE VIDEO TELEMETRY (loaded in app: \"$refName\", ${refWidth}x${refHeight}, ${"%.2f".format(refDurationSec)}s, hasAudio=$refHasAudio):",
                 if (refSceneCuts.isNotEmpty()) "  Detected visual cuts (sec): $refSceneCuts" else null,
                 if (refBeats.isNotEmpty()) "  Detected audio beats (sec): $refBeats" else null,
-                "  Note: In the app, Step 1 Reference Audio will automatically be supplied during preview/export if Include Audio Track is ON."
+                "  Note: Reference Video audio is directly accessible to scripts via `await runtime.extractReferenceAudio()` or `await runtime.extractReferenceAudioRange(startSec, endSec)` (no duration limit). If your script does NOT call `runtime.setAudioBuffer(...)`, the app plays the full Reference Audio automatically (when Include Audio Track is ON)."
             ).joinToString("\n")
         } else {
             listOf(
@@ -80,14 +81,24 @@ object ExternalStudioScriptHelper {
 
         val audioBlock = if (outputMode == OutputMode.IMAGE) {
             "AUDIO: None (Still Image Mode — skip audio extraction and synthesis)."
-        } else if (customAudioDurationSec > 0.05f) {
-            "CUSTOM AUDIO ATTACHED IN APP: \"$customAudioName\" (${"%.2f".format(customAudioDurationSec)}s), beats(sec)=$customAudioBeats"
         } else {
-            listOf(
-                "AUDIO RESOLUTION & SYNC HIERARCHY (HOW THE APP HANDLES AUDIO):",
-                "1. If Custom Audio is attached or a Reference Video is loaded in Step 1, the app supplies that audio track automatically.",
-                "2. If `clips[idx].hasAudio === true` on a user video AND the user prompt explicitly requests that clip's audio, call `const ab = runtime.extractAudio(clips[idx]); if (ab) runtime.setAudioBuffer(ab);` inside `init(clips)`.",
-                "3. If NO user audio is used AND the edit needs beat-synced rhythm (e.g. photo collage / procedural animation), synthesize a lightweight beat track via `OfflineAudioContext` (sine/triangle/sawtooth oscillators + gain ramps) and pass it to `runtime.setAudioBuffer(...)`."
+            val customHeader = if (customAudioDurationSec > 0.05f) {
+                "CUSTOM AUDIO ATTACHED IN APP: \"$customAudioName\" (${"%.2f".format(customAudioDurationSec)}s, unlimited duration), beats(sec)=$customAudioBeats\n\n"
+            } else {
+                ""
+            }
+            customHeader + listOf(
+                "AUDIO RESOLUTION, UNLIMITED DURATION & ON-THE-FLY TRIMMING (NO 90s LIMIT):",
+                "- UNLIMITED AUDIO LENGTH: The engine has NO fixed 90s or 300s cap. Full audio of ANY duration (e.g., 5m, 15m, 1h+) is supported.",
+                "- ON-THE-FLY AUDIO TRIMMING APIs (usable inside `async function init(clips)`):",
+                "  * User Video Clip audio: `const ab = await runtime.extractAudioRange(clips[idx], startSec, endSec);` (or `await runtime.extractAudio(clips[idx], startSec, endSec)` / `runtime.sliceAudioBuffer(fullBuf, startSec, endSec)`). Each returned AudioBuffer supports `.sampleRate`, `.duration`, `.numberOfChannels`, `.getChannelData(ch)`, and `.slice(s, e)`.",
+                "  * Step 1 Reference Video audio: `const ab = await runtime.extractReferenceAudioRange(startSec, endSec);` (or `await runtime.extractReferenceAudio(startSec, endSec)`).",
+                "  * Step 2A Custom Attached Music/Audio: `const ab = await runtime.extractCustomAudioRange(startSec, endSec);` (or `await runtime.extractCustomAudio(startSec, endSec)`).",
+                "- PRIORITY & PLAYBACK RULES:",
+                "  1. Whenever the user prompt requests trimming/cutting a specific timeline or time range from a video clip, Step 1 Reference Video, or Step 2A Custom Audio, you MUST extract/slice that exact `[startSec, endSec]` range and register it via `runtime.setAudioBuffer(ab)`. Calling `runtime.setAudioBuffer(...)` ALWAYS takes priority over the uncut Reference/Custom track!",
+                "  2. When trimming a user video clip `[inSec, outSec]` with its original audio, ALWAYS extract the matching `[inSec, outSec]` range via `await runtime.extractAudioRange(clip, inSec, outSec)` and call `runtime.setAudioBuffer(ab)` so audio matches the trimmed visuals 1:1 (you can apply short fade-in/fade-out via `OfflineAudioContext` if desired).",
+                "  3. If Step 2A Custom Audio or Step 1 Reference Audio is attached AND the user wants the entire uncut track from 0:00, you do not need to call `setAudioBuffer` (the app falls back to it automatically when Include Audio Track is ON).",
+                "  4. If NO user audio is used AND the edit needs beat-synced rhythm (e.g. photo collage / procedural animation), synthesize a beat track via `OfflineAudioContext` and pass it to `runtime.setAudioBuffer(...)`."
             ).joinToString("\n")
         }
 
