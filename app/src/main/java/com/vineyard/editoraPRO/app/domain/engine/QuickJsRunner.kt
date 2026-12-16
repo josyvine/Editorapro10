@@ -517,18 +517,33 @@ class QuickJsRunner(
                 null
             }
             function("setAudioFromSourceSlice") { args ->
-                val tag = str(args, 0)
-                val startSec = num(args, 1, 0f)
-                val endSec = num(args, 2, -1f)
+                val rawTag = str(args, 0)
+                val rawStart = num(args, 1, 0f)
+                val rawEnd = num(args, 2, -1f)
+                val tagParts = rawTag.split("@", limit = 2)
+                val baseTag = tagParts[0]
+                val rangeParts = tagParts.getOrNull(1)?.split(":", limit = 2)
+                val baseOffset = rangeParts?.getOrNull(0)?.toFloatOrNull()?.takeIf { it.isFinite() && it >= 0f } ?: 0f
+                val baseLimit = rangeParts?.getOrNull(1)?.toFloatOrNull()?.takeIf { it.isFinite() && it > 0f }
+
                 val srcBuf = when {
-                    tag == "ref" -> refAudioBuffer
-                    tag == "custom" -> customAudioBuffer
-                    tag.startsWith("clip:") -> tag.removePrefix("clip:").toIntOrNull()?.let { clipsList.getOrNull(it)?.audioBuffer }
+                    baseTag == "ref" -> refAudioBuffer
+                    baseTag == "custom" -> customAudioBuffer
+                    baseTag.startsWith("clip:") -> baseTag.removePrefix("clip:").toIntOrNull()?.let { clipsList.getOrNull(it)?.audioBuffer }
                     else -> null
                 }
                 if (srcBuf != null) {
-                    val resolvedEnd = if (endSec < 0f || endSec.isInfinite()) srcBuf.durationSec else endSec
-                    aiGeneratedAudioBuffer = srcBuf.slice(startSec, resolvedEnd)
+                    val safeRelStart = if (rawStart.isFinite()) rawStart.coerceAtLeast(0f) else 0f
+                    val absStart = (baseOffset + safeRelStart).coerceIn(0f, srcBuf.durationSec)
+                    val maxLimit = baseLimit?.coerceAtMost(srcBuf.durationSec) ?: srcBuf.durationSec
+                    val absEnd = if (!rawEnd.isFinite() || rawEnd < 0f) {
+                        maxLimit
+                    } else {
+                        (baseOffset + rawEnd.coerceAtLeast(0f)).coerceAtMost(maxLimit)
+                    }
+                    if (absEnd > absStart) {
+                        aiGeneratedAudioBuffer = srcBuf.slice(absStart, absEnd)
+                    }
                 }
                 null
             }
@@ -620,24 +635,33 @@ class QuickJsRunner(
                 val endSec = num(args, 2, -1f)
                 val lower = rawHandle.lowercase()
                 when (lower) {
-                    "ref", "reference" -> audioBufferToJsMap(extractReferenceAudioRange(startSec, endSec), null, null)
-                    "custom", "music" -> audioBufferToJsMap(extractCustomAudioRange(startSec, endSec), null, null)
+                    "ref", "reference" -> {
+                        val buf = extractReferenceAudioRange(startSec, endSec)
+                        audioBufferToJsMap(buf, null, buildRangeSourceTag("ref", startSec, endSec, buf))
+                    }
+                    "custom", "music" -> {
+                        val buf = extractCustomAudioRange(startSec, endSec)
+                        audioBufferToJsMap(buf, null, buildRangeSourceTag("custom", startSec, endSec, buf))
+                    }
                     else -> {
                         val clipIdx = parseClipIndex(rawHandle)
                         val buf = if (clipIdx != null) extractAudioRange(clipIdx, startSec, endSec) else null
-                        audioBufferToJsMap(buf, null, null)
+                        val tag = if (clipIdx != null) buildRangeSourceTag("clip:$clipIdx", startSec, endSec, buf) else null
+                        audioBufferToJsMap(buf, clipIdx, tag)
                     }
                 }
             }
             asyncFunction("extractReferenceAudioRange") { args ->
                 val startSec = num(args, 0, 0f)
                 val endSec = num(args, 1, -1f)
-                audioBufferToJsMap(extractReferenceAudioRange(startSec, endSec), null, null)
+                val buf = extractReferenceAudioRange(startSec, endSec)
+                audioBufferToJsMap(buf, null, buildRangeSourceTag("ref", startSec, endSec, buf))
             }
             asyncFunction("extractCustomAudioRange") { args ->
                 val startSec = num(args, 0, 0f)
                 val endSec = num(args, 1, -1f)
-                audioBufferToJsMap(extractCustomAudioRange(startSec, endSec), null, null)
+                val buf = extractCustomAudioRange(startSec, endSec)
+                audioBufferToJsMap(buf, null, buildRangeSourceTag("custom", startSec, endSec, buf))
             }
         }
     }
@@ -1538,17 +1562,19 @@ class QuickJsRunner(
     override suspend fun extractAudioRange(clipIndex: Int, startSec: Float, endSec: Float): PcmAudioBuffer? {
         val clip = clipsList.getOrNull(clipIndex) ?: return null
         if (!clip.hasAudio) return null
-        val resolvedEnd = if (endSec < 0f || endSec.isInfinite()) {
-            clip.effectiveAudioDurationSec.takeIf { it > 0f } ?: clip.durationSec
-        } else {
-            endSec
-        }
-        if (resolvedEnd <= startSec) return null
+        val safeStart = if (startSec.isFinite()) startSec.coerceAtLeast(0f) else 0f
         val cached = clip.audioBuffer
-        if (cached != null && startSec < cached.durationSec && resolvedEnd <= cached.durationSec + 0.25f) {
-            return cached.slice(startSec, resolvedEnd)
+        val maxDur = cached?.durationSec ?: (clip.effectiveAudioDurationSec.takeIf { it > 0f } ?: clip.durationSec)
+        val resolvedEnd = if (!endSec.isFinite() || endSec < 0f) {
+            if (maxDur > 0f) maxDur else Float.POSITIVE_INFINITY
+        } else {
+            if (maxDur > 0f) endSec.coerceAtMost(maxDur) else endSec
         }
-        return BeatDetector.decodeAudioRangeFromFile(clip.localFile, startSec, resolvedEnd)
+        if (resolvedEnd <= safeStart) return null
+        if (cached != null && safeStart < cached.durationSec) {
+            return cached.slice(safeStart, resolvedEnd.coerceAtMost(cached.durationSec))
+        }
+        return BeatDetector.decodeAudioRangeFromFile(clip.localFile, safeStart, resolvedEnd)
     }
 
     override fun extractReferenceAudio(): PcmAudioBuffer? = refAudioBuffer
@@ -1556,13 +1582,18 @@ class QuickJsRunner(
     override suspend fun extractReferenceAudioRange(startSec: Float, endSec: Float): PcmAudioBuffer? {
         val cached = refAudioBuffer
         val file = refAudioFile
+        val safeStart = if (startSec.isFinite()) startSec.coerceAtLeast(0f) else 0f
         val maxDur = cached?.durationSec ?: file?.let { BeatDetector.probeAudioDurationSec(it) } ?: 0f
-        val resolvedEnd = if (endSec < 0f || endSec.isInfinite()) maxDur else endSec
-        if (resolvedEnd <= startSec) return null
-        if (cached != null && startSec < cached.durationSec && resolvedEnd <= cached.durationSec + 0.25f) {
-            return cached.slice(startSec, resolvedEnd)
+        val resolvedEnd = if (!endSec.isFinite() || endSec < 0f) {
+            if (maxDur > 0f) maxDur else Float.POSITIVE_INFINITY
+        } else {
+            if (maxDur > 0f) endSec.coerceAtMost(maxDur) else endSec
         }
-        return file?.let { BeatDetector.decodeAudioRangeFromFile(it, startSec, resolvedEnd) }
+        if (resolvedEnd <= safeStart) return null
+        if (cached != null && safeStart < cached.durationSec) {
+            return cached.slice(safeStart, resolvedEnd.coerceAtMost(cached.durationSec))
+        }
+        return file?.let { BeatDetector.decodeAudioRangeFromFile(it, safeStart, resolvedEnd) }
     }
 
     override fun extractCustomAudio(): PcmAudioBuffer? = customAudioBuffer
@@ -1570,22 +1601,44 @@ class QuickJsRunner(
     override suspend fun extractCustomAudioRange(startSec: Float, endSec: Float): PcmAudioBuffer? {
         val cached = customAudioBuffer
         val file = customAudioFile
+        val safeStart = if (startSec.isFinite()) startSec.coerceAtLeast(0f) else 0f
         val maxDur = cached?.durationSec ?: file?.let { BeatDetector.probeAudioDurationSec(it) } ?: 0f
-        val resolvedEnd = if (endSec < 0f || endSec.isInfinite()) maxDur else endSec
-        if (resolvedEnd <= startSec) return null
-        if (cached != null && startSec < cached.durationSec && resolvedEnd <= cached.durationSec + 0.25f) {
-            return cached.slice(startSec, resolvedEnd)
+        val resolvedEnd = if (!endSec.isFinite() || endSec < 0f) {
+            if (maxDur > 0f) maxDur else Float.POSITIVE_INFINITY
+        } else {
+            if (maxDur > 0f) endSec.coerceAtMost(maxDur) else endSec
         }
-        return file?.let { BeatDetector.decodeAudioRangeFromFile(it, startSec, resolvedEnd) }
+        if (resolvedEnd <= safeStart) return null
+        if (cached != null && safeStart < cached.durationSec) {
+            return cached.slice(safeStart, resolvedEnd.coerceAtMost(cached.durationSec))
+        }
+        return file?.let { BeatDetector.decodeAudioRangeFromFile(it, safeStart, resolvedEnd) }
     }
 
     override fun sliceAudio(buffer: PcmAudioBuffer, startSec: Float, endSec: Float): PcmAudioBuffer {
-        val resolvedEnd = if (endSec < 0f || endSec.isInfinite()) buffer.durationSec else endSec
-        return buffer.slice(startSec, resolvedEnd)
+        val safeStart = if (startSec.isFinite()) startSec.coerceAtLeast(0f) else 0f
+        val resolvedEnd = if (!endSec.isFinite() || endSec < 0f) buffer.durationSec else endSec.coerceAtMost(buffer.durationSec)
+        return buffer.slice(safeStart, resolvedEnd)
     }
 
     override fun setAudioBuffer(buffer: PcmAudioBuffer?) {
         aiGeneratedAudioBuffer = buffer
+    }
+
+    private fun buildRangeSourceTag(
+        baseTag: String,
+        startSec: Float,
+        endSec: Float,
+        resultBuf: PcmAudioBuffer?
+    ): String? {
+        val buf = resultBuf ?: return null
+        val safeStart = if (startSec.isFinite()) startSec.coerceAtLeast(0f) else 0f
+        val safeEnd = if (endSec.isFinite() && endSec > safeStart) {
+            endSec
+        } else {
+            safeStart + buf.durationSec
+        }
+        return "$baseTag@$safeStart:$safeEnd"
     }
 
     private fun audioBufferToJsMap(buf: PcmAudioBuffer?, clipIdx: Int?, sourceTag: String?): Map<String, Any>? {
