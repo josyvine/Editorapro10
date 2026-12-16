@@ -12,10 +12,13 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.consumeWindowInsets
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.widthIn
@@ -31,6 +34,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
@@ -38,7 +42,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.vineyard.editoraPRO.app.data.model.MainTab
-import com.vineyard.editoraPRO.app.data.model.OutputMode
+import com.vineyard.editoraPRO.app.domain.export.BackgroundOptimizationHelper
 import com.vineyard.editoraPRO.app.ui.StudioViewModel
 import com.vineyard.editoraPRO.app.ui.components.AdMobBanner
 import com.vineyard.editoraPRO.app.ui.components.BottomNavBar
@@ -54,12 +58,14 @@ import com.vineyard.editoraPRO.app.ui.theme.EditoraSurface2
 import com.vineyard.editoraPRO.app.ui.theme.EditoraTextPrimary
 import kotlinx.coroutines.delay
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun AppNavigation(
     viewModel: StudioViewModel,
     modifier: Modifier = Modifier,
     adsInitialized: Boolean = false
 ) {
+    val context = LocalContext.current
     val state by viewModel.uiState.collectAsStateWithLifecycle()
     val isBackInterceptorEnabled = state.activeTab != MainTab.STUDIO ||
         state.wizardStep > 1 ||
@@ -104,20 +110,16 @@ fun AppNavigation(
                         .fillMaxWidth()
                         .wrapContentHeight()
                 ) {
-                    AdMobBanner(
-                        adsInitialized = adsInitialized,
-                        modifier = if (useRail) {
-                            Modifier.navigationBarsPadding()
-                        } else {
-                            Modifier
-                        }
-                    )
                     if (!useRail) {
                         BottomNavBar(
                             activeTab = state.activeTab,
                             onSelectTab = viewModel::setActiveTab
                         )
                     }
+                    AdMobBanner(
+                        adsInitialized = adsInitialized,
+                        modifier = Modifier.navigationBarsPadding()
+                    )
                 }
             }
         ) { innerPadding ->
@@ -125,6 +127,8 @@ fun AppNavigation(
                 modifier = Modifier
                     .fillMaxSize()
                     .padding(innerPadding)
+                    .consumeWindowInsets(innerPadding)
+                    .imePadding()
             ) {
                 if (useRail) {
                     SideNavRail(
@@ -194,6 +198,7 @@ fun AppNavigation(
                                 onSaveToGallery = viewModel::saveExportedToGallery,
                                 onNavigateToSettings = { viewModel.setActiveTab(MainTab.SETTINGS) },
                                 onSelectStep2SubStep = viewModel::setStep2SubStep,
+                                onToggleOptionsPromptExpanded = viewModel::toggleOptionsPromptExpanded,
                                 onBuildPreviewProxy = viewModel::buildPreviewProxy,
                                 onCancelPreviewProxy = viewModel::cancelPreviewProxyBuild,
                                 onCancelExport = viewModel::cancelExport,
@@ -222,6 +227,11 @@ fun AppNavigation(
                                 onExportImageWithWatermark = viewModel::startImageExport,
                                 onWatchAdForCleanExports = viewModel::watchAdForCleanExports,
                                 onPreloadRewardedAd = viewModel::preloadRewardedAd,
+                                onOptimizeBackgroundExport = {
+                                    (context as? Activity)?.let { act ->
+                                        BackgroundOptimizationHelper.requestIgnoreBatteryOptimizations(act)
+                                    }
+                                },
                                 onToggleQrGenerationEnabled = viewModel::toggleQrGenerationEnabled,
                                 onOpenQrGallery = { viewModel.setQrGalleryOpen(true) },
                                 onCloseQrGallery = { viewModel.setQrGalleryOpen(false) },
