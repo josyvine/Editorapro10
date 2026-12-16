@@ -110,7 +110,10 @@ object StagePromptFactory {
         userClipTracking: List<ClipTrackingReport> = emptyList(),
         outputMode: OutputMode = OutputMode.VIDEO,
         imageFormat: ImageExportFormat = ImageExportFormat.PNG,
-        includeQrInstructions: Boolean = false
+        includeQrInstructions: Boolean = false,
+        refHasAudio: Boolean = false,
+        customAudioName: String = "",
+        customAudioDurationSec: Float = 0f
     ): String {
         val meta = refAnalysis.meta
         val firstAsset = clips.firstOrNull()
@@ -196,7 +199,14 @@ object StagePromptFactory {
             "UPLOADED USER MEDIA ITEMS (${clips.size} items, clipIndex 0..${max(0, clips.size - 1)}):",
             clipSummaries,
             "REFERENCE ASPECT RATIO: $refAspectStr | PRIMARY USER MEDIA NATIVE SIZE: $userAspectStr",
-            if (outputMode == OutputMode.VIDEO && customAudioBeats.isNotEmpty()) "CUSTOM ATTACHED AUDIO BEATS (sec): $customAudioBeats" else null
+            if (outputMode == OutputMode.VIDEO && refHasAudio) {
+                "REFERENCE VIDEO AUDIO: Available (unlimited duration). Accessible via `await runtime.extractReferenceAudioRange(startSec, endSec)` or `await runtime.extractReferenceAudio(startSec, endSec)`."
+            } else null,
+            if (outputMode == OutputMode.VIDEO && customAudioDurationSec > 0.05f) {
+                "CUSTOM ATTACHED AUDIO: \"$customAudioName\" (${"%.2f".format(customAudioDurationSec)}s, unlimited duration) | Beats(sec): $customAudioBeats | Trimmable via `await runtime.extractCustomAudioRange(startSec, endSec)`."
+            } else if (outputMode == OutputMode.VIDEO && customAudioBeats.isNotEmpty()) {
+                "CUSTOM ATTACHED AUDIO BEATS (sec): $customAudioBeats"
+            } else null
         ) + imageModeHeader + trackingLines + listOf(
             "",
             GeminiPrompts.RUNTIME_DOC_STRING,
@@ -217,8 +227,8 @@ object StagePromptFactory {
             "   - USER ENGINE OVERRIDE: If the user prompt specifies an engine (`EdgeSAM`, `SAM`, `Slot 1`, `Slot 2`, `MediaPipe`), ALWAYS use that exact engine (`runtime.segmentSam` for EdgeSAM/SAM/Slot 1/Slot 2; `runtime.segmentMediaPipe` for MediaPipe).",
             "   - DEFAULT CUTOUT ROUTING: For background removal (`remove background`, `keep only my body`, `isolate subject`, `cutout`), prefer `const cutout = await runtime.segmentSam(frame, Math.min(width, 720), Math.min(height, 720), {}, 0.14);` — it automatically routes through Custom Slot 2 (Video Tracking) if loaded, Custom Slot 1 (Universal Cutout) for photos & video fallback, or Built-in EdgeSAM when slots are empty! Only use `runtime.segmentMediaPipe` when explicitly requested by the user or for fast multi-person crowd tracking.",
             "   - BACKGROUND REMOVAL VS. KEEP ORIGINAL BODY: When the user asks to remove the background (`remove background`, `keep only my body`, `keep my body original`), NEVER draw the original unmasked video `frame` onto `ctx` as the background (`runtime.drawCover(ctx, frame, ...)` on main `ctx`)! First paint a clean backdrop (solid `#000000`, dark studio gradient `#141923` to `#0b0e14`, or stylized scene), then draw `cutout` directly using `runtime.drawCover(ctx, cutout, 0, 0, width, height, 1.0)` so the subject's original RGB face, skin, and clothes stay 100% intact (NOT a black/dark silhouette!). Only keep the original video background if the user explicitly asks to keep their background/premises intact.",
-            "   - Reuse a single consistent `(segW, segH)` per clip (e.g. `Math.min(width, 720)`) so mask caching is fast across frames. Use `runtime.chromaKey(...)` for green-screen despill.",
-            "10. AUDIO FROM USER CLIPS: Only call `runtime.extractAudio(clips[idx])` if `hasAudio === true` on that clip AND the user explicitly wants clip audio.",
+            "   - Reuse a single consistent `(segW, segH)` per clip (e.g. `Math.min(width, 720)`) so mask caching is fast across frames. Use `runtime.chromaKey(...)` for green-screen removal.",
+            "10. UNLIMITED AUDIO & ON-THE-FLY TRIMMING (NO 90s LIMIT): Any duration (e.g., 5m, 15m+) is supported across ALL audio sources. Inside `init(clips)`, scripts CAN dynamically slice/trim audio from User Clips (`await runtime.extractAudioRange(clips[idx], startSec, endSec)`), Step 1 Reference Video (`await runtime.extractReferenceAudioRange(startSec, endSec)`), or Step 2A Custom Audio (`await runtime.extractCustomAudioRange(startSec, endSec)`), or use `runtime.sliceAudioBuffer(buf, startSec, endSec)`. Calling `runtime.setAudioBuffer(ab)` ALWAYS takes priority over the uncut Reference/Custom track — so whenever a user trims a video clip or asks to cut/trim audio to a specific timeline `[inSec, outSec]`, extract that exact audio range and pass it to `runtime.setAudioBuffer(ab)`! Leave `setAudioBuffer` uncalled only when using the full uncut Reference/Custom audio as-is.",
             "11. EXACT TILE PLATE & GRID SIZING: If one of the user's images is a background/tile grid plate, draw THAT exact tile image as the background, count its EXACT columns and rows, and fill 100% of each tile interior cleanly using `runtime.drawCover(...)`.",
             "12. Do NOT declare `const tools = ...` in your code (Stage 1 `tools` is already in scope). Declare variables cleanly inside each `if/else` branch.",
             "13. TEXT SIZING & SAFETY: Use proportional font size (`Math.round(width * 0.068)`) and pass `width * 0.88` as `maxWidth` in `ctx.fillText(text, x, y, width * 0.88)`.",
@@ -324,11 +334,18 @@ object StagePromptFactory {
             "UPLOADED USER MEDIA ITEMS (${clips.size} items, clipIndex 0..${max(0, clips.size - 1)}):",
             clipSummaries,
             if (outputMode == OutputMode.VIDEO) {
-                if (customAudioDurationSec > 0.05f) {
-                    "ATTACHED CUSTOM AUDIO: \"$customAudioName\" (${"%.2f".format(customAudioDurationSec)}s). Detected beat peaks (sec): $customAudioBeats"
+                val customInfo = if (customAudioDurationSec > 0.05f) {
+                    "ATTACHED CUSTOM AUDIO: \"$customAudioName\" (${"%.2f".format(customAudioDurationSec)}s, unlimited duration). Detected beat peaks (sec): $customAudioBeats\n"
                 } else {
-                    "AUDIO HANDLING: Check `hasAudio` on uploaded clips above! If the user asks to use a clip's audio, call `const buf = runtime.extractAudio(clips[idx]); if (buf) runtime.setAudioBuffer(buf);` inside `init(clips)`. Only if no clip audio is used AND the prompt implies music/sound, you MAY synthesize an `AudioBuffer` via `OfflineAudioContext` and pass it to `runtime.setAudioBuffer(...)`."
+                    ""
                 }
+                customInfo +
+                    "UNLIMITED AUDIO & ON-THE-FLY TRIMMING (NO 90s LIMIT): Any audio duration (5m, 15m, 1h+) is supported. " +
+                    "Inside `init(clips)`, scripts CAN extract and trim audio from ANY source on the fly: " +
+                    "(1) User Video Clips via `await runtime.extractAudioRange(clips[idx], startSec, endSec)` (or `await runtime.extractAudio(clips[idx], startSec, endSec)`), " +
+                    "(2) Custom Attached Audio via `await runtime.extractCustomAudioRange(startSec, endSec)`, or " +
+                    "(3) Step 1 Reference Audio via `await runtime.extractReferenceAudioRange(startSec, endSec)` (or `runtime.sliceAudioBuffer(buf, startSec, endSec)`). " +
+                    "PRIORITY RULE: Whenever the user trims/cuts a video clip or asks to cut/trim audio to a specific timeline `[inSec, outSec]`, extract that exact range and call `runtime.setAudioBuffer(ab)` — calling `setAudioBuffer` ALWAYS takes priority over the uncut background track! Only leave `setAudioBuffer` uncalled if using full uncut Custom/Reference audio, or synthesize with `OfflineAudioContext` if no user audio exists and sound is implied."
             } else null
         ) + imageModeHeader + trackingLines + listOf(
             "",
@@ -377,7 +394,7 @@ object StagePromptFactory {
 
     fun buildClipSummariesJson(clips: List<ClipAsset>): String {
         return clips.mapIndexed { idx, c ->
-            """{"clipIndex":$idx,"type":"${if (c.isImage) "image" else "video"}","name":${json.encodeToString(c.name)},"durationSec":${"%.2f".format(c.durationSec)},"width":${c.width},"height":${c.height},"hasAudio":${c.hasAudio},"audioDurationSec":${"%.2f".format(c.audioDurationSec)}}"""
+            """{"clipIndex":$idx,"type":"${if (c.isImage) "image" else "video"}","name":${json.encodeToString(c.name)},"durationSec":${"%.2f".format(c.durationSec)},"width":${c.width},"height":${c.height},"hasAudio":${c.hasAudio},"audioDurationSec":${"%.2f".format(c.effectiveAudioDurationSec)}}"""
         }.joinToString(",", "[", "]")
     }
 }
