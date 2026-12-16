@@ -124,6 +124,17 @@ object StagePromptFactory {
         val clipSummaries = buildClipSummariesJson(clips)
         val trackingLines = buildTrackingPromptSection(refTracking, userClipTracking)
 
+        val audioRule10 = when {
+            outputMode == OutputMode.IMAGE ->
+                "10. AUDIO (STILL IMAGE MODE): Do NOT extract, synthesize, or set any audio buffer."
+            customAudioDurationSec > 0.05f ->
+                "10. AUDIO HIERARCHY & ON-THE-FLY TRIMMING (CUSTOM AUDIO ACTIVE): Custom Attached Audio (\"$customAudioName\", ${"%.2f".format(customAudioDurationSec)}s, unlimited duration) is the PRIMARY soundtrack and is supplied automatically by the app. Leave `runtime.setAudioBuffer(...)` UNCALLED when using the full uncut Custom Audio track. ONLY call `runtime.setAudioBuffer(ab)` if: (a) the user asks to trim/cut Custom Audio to `[startSec, endSec]` -> use `const ab = await runtime.extractCustomAudioRange(startSec, endSec); if (ab) runtime.setAudioBuffer(ab);`, OR (b) the user prompt EXPLICITLY asks to replace Custom Audio with a user video clip's audio -> use `const ab = await runtime.extractAudioRange(clips[idx], startSec, endSec); if (ab) runtime.setAudioBuffer(ab);`. NEVER extract user clip audio or synthesize `OfflineAudioContext` audio over Custom Audio unless explicitly requested!"
+            refHasAudio ->
+                "10. AUDIO HIERARCHY & ON-THE-FLY TRIMMING (REFERENCE VIDEO AUDIO IS PRIMARY): Step 1 Reference Video has an active audio track and is the PRIMARY DEFAULT SOUNDTRACK for this edit — even when user images OR user video clips (`hasAudio === true`) are uploaded and visually cut/trimmed to `[inSec, outSec]` segments! By default, leave `runtime.setAudioBuffer(...)` UNCALLED so the app automatically supplies the Reference Video's audio track. ONLY call `runtime.setAudioBuffer(ab)` in two explicit cases: (a) the user asks to trim/cut the Reference Video or its audio to `[startSec, endSec]` -> use `const ab = await runtime.extractReferenceAudioRange(startSec, endSec); if (ab) runtime.setAudioBuffer(ab);`, OR (b) the user prompt EXPLICITLY requests using/keeping a user video clip's own audio instead of the Reference Video's audio (or asks to mute/remove/replace reference audio) -> use `const ab = await runtime.extractAudioRange(clips[idx], startSec, endSec); if (ab) runtime.setAudioBuffer(ab);`. NEVER call `extractAudio` / `extractAudioRange` on user clips just because user media was uploaded or visually trimmed in `editPlan`, and NEVER overwrite Reference Video audio with `OfflineAudioContext` synth audio!"
+            else ->
+                "10. UNLIMITED AUDIO & ON-THE-FLY TRIMMING (NO LOCAL REF AUDIO): Any duration (e.g., 5m, 15m+) is supported across ALL audio sources. Inside `init(clips)`, scripts CAN dynamically slice/trim audio from User Clips (`await runtime.extractAudioRange(clips[idx], startSec, endSec)`) or use `runtime.sliceAudioBuffer(buf, startSec, endSec)`. Whenever `clips[idx].hasAudio === true` and the user wants/trims that clip with its audio to `[inSec, outSec]`, extract that exact audio range and pass it to `runtime.setAudioBuffer(ab)`, or synthesize via `OfflineAudioContext` if no user audio exists and sound is implied."
+        }
+
         val imageModeHeader = if (outputMode == OutputMode.IMAGE) {
             listOf(
                 "",
@@ -200,10 +211,10 @@ object StagePromptFactory {
             clipSummaries,
             "REFERENCE ASPECT RATIO: $refAspectStr | PRIMARY USER MEDIA NATIVE SIZE: $userAspectStr",
             if (outputMode == OutputMode.VIDEO && refHasAudio) {
-                "REFERENCE VIDEO AUDIO: Available (unlimited duration). Accessible via `await runtime.extractReferenceAudioRange(startSec, endSec)` or `await runtime.extractReferenceAudio(startSec, endSec)`."
+                "REFERENCE VIDEO AUDIO (PRIMARY DEFAULT TRACK): Available (unlimited duration). Supplied automatically by the app if `runtime.setAudioBuffer(...)` is NOT called. Only trim via `await runtime.extractReferenceAudioRange(startSec, endSec)` if user asks to trim reference audio."
             } else null,
             if (outputMode == OutputMode.VIDEO && customAudioDurationSec > 0.05f) {
-                "CUSTOM ATTACHED AUDIO: \"$customAudioName\" (${"%.2f".format(customAudioDurationSec)}s, unlimited duration) | Beats(sec): $customAudioBeats | Trimmable via `await runtime.extractCustomAudioRange(startSec, endSec)`."
+                "CUSTOM ATTACHED AUDIO (PRIMARY TRACK WHEN ATTACHED): \"$customAudioName\" (${"%.2f".format(customAudioDurationSec)}s, unlimited duration) | Beats(sec): $customAudioBeats | Supplied automatically if `runtime.setAudioBuffer(...)` is NOT called. Only trim via `await runtime.extractCustomAudioRange(startSec, endSec)` if user asks to trim custom audio."
             } else if (outputMode == OutputMode.VIDEO && customAudioBeats.isNotEmpty()) {
                 "CUSTOM ATTACHED AUDIO BEATS (sec): $customAudioBeats"
             } else null
@@ -228,7 +239,7 @@ object StagePromptFactory {
             "   - DEFAULT CUTOUT ROUTING: For background removal (`remove background`, `keep only my body`, `isolate subject`, `cutout`), prefer `const cutout = await runtime.segmentSam(frame, Math.min(width, 720), Math.min(height, 720), {}, 0.14);` — it automatically routes through Custom Slot 2 (Video Tracking) if loaded, Custom Slot 1 (Universal Cutout) for photos & video fallback, or Built-in EdgeSAM when slots are empty! Only use `runtime.segmentMediaPipe` when explicitly requested by the user or for fast multi-person crowd tracking.",
             "   - BACKGROUND REMOVAL VS. KEEP ORIGINAL BODY: When the user asks to remove the background (`remove background`, `keep only my body`, `keep my body original`), NEVER draw the original unmasked video `frame` onto `ctx` as the background (`runtime.drawCover(ctx, frame, ...)` on main `ctx`)! First paint a clean backdrop (solid `#000000`, dark studio gradient `#141923` to `#0b0e14`, or stylized scene), then draw `cutout` directly using `runtime.drawCover(ctx, cutout, 0, 0, width, height, 1.0)` so the subject's original RGB face, skin, and clothes stay 100% intact (NOT a black/dark silhouette!). Only keep the original video background if the user explicitly asks to keep their background/premises intact.",
             "   - Reuse a single consistent `(segW, segH)` per clip (e.g. `Math.min(width, 720)`) so mask caching is fast across frames. Use `runtime.chromaKey(...)` for green-screen removal.",
-            "10. UNLIMITED AUDIO & ON-THE-FLY TRIMMING (NO 90s LIMIT): Any duration (e.g., 5m, 15m+) is supported across ALL audio sources. Inside `init(clips)`, scripts CAN dynamically slice/trim audio from User Clips (`await runtime.extractAudioRange(clips[idx], startSec, endSec)`), Step 1 Reference Video (`await runtime.extractReferenceAudioRange(startSec, endSec)`), or Step 2A Custom Audio (`await runtime.extractCustomAudioRange(startSec, endSec)`), or use `runtime.sliceAudioBuffer(buf, startSec, endSec)`. Calling `runtime.setAudioBuffer(ab)` ALWAYS takes priority over the uncut Reference/Custom track — so whenever a user trims a video clip or asks to cut/trim audio to a specific timeline `[inSec, outSec]`, extract that exact audio range and pass it to `runtime.setAudioBuffer(ab)`! Leave `setAudioBuffer` uncalled only when using the full uncut Reference/Custom audio as-is.",
+            audioRule10,
             "11. EXACT TILE PLATE & GRID SIZING: If one of the user's images is a background/tile grid plate, draw THAT exact tile image as the background, count its EXACT columns and rows, and fill 100% of each tile interior cleanly using `runtime.drawCover(...)`.",
             "12. Do NOT declare `const tools = ...` in your code (Stage 1 `tools` is already in scope). Declare variables cleanly inside each `if/else` branch.",
             "13. TEXT SIZING & SAFETY: Use proportional font size (`Math.round(width * 0.068)`) and pass `width * 0.88` as `maxWidth` in `ctx.fillText(text, x, y, width * 0.88)`.",
@@ -334,18 +345,17 @@ object StagePromptFactory {
             "UPLOADED USER MEDIA ITEMS (${clips.size} items, clipIndex 0..${max(0, clips.size - 1)}):",
             clipSummaries,
             if (outputMode == OutputMode.VIDEO) {
-                val customInfo = if (customAudioDurationSec > 0.05f) {
-                    "ATTACHED CUSTOM AUDIO: \"$customAudioName\" (${"%.2f".format(customAudioDurationSec)}s, unlimited duration). Detected beat peaks (sec): $customAudioBeats\n"
+                if (customAudioDurationSec > 0.05f) {
+                    "ATTACHED CUSTOM AUDIO (PRIMARY SOUNDTRACK): \"$customAudioName\" (${"%.2f".format(customAudioDurationSec)}s, unlimited duration). Detected beat peaks (sec): $customAudioBeats\n" +
+                        "AUDIO HIERARCHY & ON-THE-FLY TRIMMING (CUSTOM AUDIO ACTIVE): The app automatically supplies \"$customAudioName\" as the soundtrack. Leave `runtime.setAudioBuffer(...)` UNCALLED when using the full uncut Custom Audio track. ONLY call `runtime.setAudioBuffer(ab)` if: (a) the user asks to trim/cut the Custom Audio to `[startSec, endSec]` -> use `const ab = await runtime.extractCustomAudioRange(startSec, endSec); if (ab) runtime.setAudioBuffer(ab);`, OR (b) the user prompt EXPLICITLY requests using a user video clip's own audio instead of the attached Custom Audio -> use `const ab = await runtime.extractAudioRange(clips[idx], startSec, endSec); if (ab) runtime.setAudioBuffer(ab);`. NEVER extract user clip audio or synthesize `OfflineAudioContext` audio over Custom Audio unless explicitly requested!"
                 } else {
-                    ""
-                }
-                customInfo +
                     "UNLIMITED AUDIO & ON-THE-FLY TRIMMING (NO 90s LIMIT): Any audio duration (5m, 15m, 1h+) is supported. " +
-                    "Inside `init(clips)`, scripts CAN extract and trim audio from ANY source on the fly: " +
-                    "(1) User Video Clips via `await runtime.extractAudioRange(clips[idx], startSec, endSec)` (or `await runtime.extractAudio(clips[idx], startSec, endSec)`), " +
-                    "(2) Custom Attached Audio via `await runtime.extractCustomAudioRange(startSec, endSec)`, or " +
-                    "(3) Step 1 Reference Audio via `await runtime.extractReferenceAudioRange(startSec, endSec)` (or `runtime.sliceAudioBuffer(buf, startSec, endSec)`). " +
-                    "PRIORITY RULE: Whenever the user trims/cuts a video clip or asks to cut/trim audio to a specific timeline `[inSec, outSec]`, extract that exact range and call `runtime.setAudioBuffer(ab)` — calling `setAudioBuffer` ALWAYS takes priority over the uncut background track! Only leave `setAudioBuffer` uncalled if using full uncut Custom/Reference audio, or synthesize with `OfflineAudioContext` if no user audio exists and sound is implied."
+                        "Inside `init(clips)`, scripts CAN extract and trim audio from ANY source on the fly: " +
+                        "(1) User Video Clips via `await runtime.extractAudioRange(clips[idx], startSec, endSec)` (or `await runtime.extractAudio(clips[idx], startSec, endSec)`), " +
+                        "(2) Custom Attached Audio via `await runtime.extractCustomAudioRange(startSec, endSec)`, or " +
+                        "(3) Step 1 Reference Audio via `await runtime.extractReferenceAudioRange(startSec, endSec)` (or `runtime.sliceAudioBuffer(buf, startSec, endSec)`). " +
+                        "PRIORITY RULE: Whenever the user trims/cuts a video clip with its audio (`hasAudio === true`) or asks to cut/trim clip audio to a specific timeline `[inSec, outSec]`, extract that exact range and call `runtime.setAudioBuffer(ab)` — calling `setAudioBuffer` ALWAYS takes priority over the uncut background track! Only leave `setAudioBuffer` uncalled if using full uncut Custom/Reference audio, or synthesize with `OfflineAudioContext` if no user audio exists and sound is implied."
+                }
             } else null
         ) + imageModeHeader + trackingLines + listOf(
             "",
