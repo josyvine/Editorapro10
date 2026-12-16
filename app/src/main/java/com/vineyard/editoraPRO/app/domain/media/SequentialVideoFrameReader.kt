@@ -17,6 +17,7 @@ import android.os.Build
 import android.os.Handler
 import android.os.HandlerThread
 import android.os.Process
+import android.os.SystemClock
 import android.view.Surface
 import java.io.File
 import java.nio.ByteBuffer
@@ -148,7 +149,11 @@ class SequentialVideoFrameReader(
             }
         }
         if (!posted) return null
-        runCatching { latch.await(8L, TimeUnit.SECONDS) }
+        val completed = runCatching { latch.await(5L, TimeUnit.SECONDS) }.getOrDefault(false)
+        if (!completed) {
+            codecUnavailable = true
+            return null
+        }
         return resultRef.get()
     }
 
@@ -206,17 +211,27 @@ class SequentialVideoFrameReader(
         val toleranceUs = 16_000L
         val info = MediaCodec.BufferInfo()
         var renderedThisCall = false
-        var spinCount = 0
+        val decodeStartMs = SystemClock.elapsedRealtime()
+        val deadlineMs = if (needSeek) 4200L else 1500L
 
-        while (!isReleased && currentFramePtsUs < targetUs - toleranceUs && !outputEos && spinCount++ < 3000) {
+        while (!isReleased && currentFramePtsUs < targetUs - toleranceUs && !outputEos) {
+            if (SystemClock.elapsedRealtime() - decodeStartMs > deadlineMs) {
+                codecUnavailable = true
+                releaseCodecAndEglOnThread()
+                return null
+            }
+
+            // Feed up to 4 queued packets non-blockingly so the hardware decoder stays saturated
             if (!inputEos) {
-                val inIdx = dec.dequeueInputBuffer(5_000L)
-                if (inIdx >= 0) {
+                for (feed in 0 until 4) {
+                    val inIdx = dec.dequeueInputBuffer(0L)
+                    if (inIdx < 0) break
                     val inBuf = dec.getInputBuffer(inIdx)
                     val sampleSize = if (inBuf != null) ext.readSampleData(inBuf, 0) else -1
                     if (sampleSize < 0) {
                         dec.queueInputBuffer(inIdx, 0, 0, 0L, MediaCodec.BUFFER_FLAG_END_OF_STREAM)
                         inputEos = true
+                        break
                     } else {
                         val sampleTime = ext.sampleTime
                         dec.queueInputBuffer(inIdx, 0, sampleSize, sampleTime, 0)
@@ -225,31 +240,44 @@ class SequentialVideoFrameReader(
                 }
             }
 
-            val outIdx = dec.dequeueOutputBuffer(info, 5_000L)
-            if (outIdx >= 0) {
+            // Drain decoded frames; on Surface output buffers, BufferInfo.size is often 0 on Android hardware decoders
+            var outIdx = dec.dequeueOutputBuffer(info, 2_000L)
+            while (outIdx >= 0 && !isReleased) {
                 val ptsUs = info.presentationTimeUs
+                val isCodecConfig = (info.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG) != 0
                 val isEosFlag = (info.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0
                 if (isEosFlag) {
                     outputEos = true
                 }
 
-                val shouldRender = (ptsUs >= targetUs - toleranceUs) || (isEosFlag && currentFramePtsUs < 0L)
-                if (shouldRender && info.size > 0) {
-                    synchronized(frameSync) {
-                        frameAvailable = false
-                    }
-                    dec.releaseOutputBuffer(outIdx, true)
-                    if (awaitAndDrawSurfaceToBuffer()) {
+                if (isCodecConfig || (isEosFlag && info.size == 0 && currentFramePtsUs >= 0L)) {
+                    dec.releaseOutputBuffer(outIdx, false)
+                } else {
+                    val shouldRender = (ptsUs >= targetUs - toleranceUs) || isEosFlag
+                    if (shouldRender) {
+                        synchronized(frameSync) {
+                            frameAvailable = false
+                        }
+                        dec.releaseOutputBuffer(outIdx, true)
+                        if (!awaitAndDrawSurfaceToBuffer()) {
+                            codecUnavailable = true
+                            releaseCodecAndEglOnThread()
+                            return null
+                        }
                         currentFramePtsUs = ptsUs
                         renderedThisCall = true
-                    }
-                } else {
-                    // Skip GL render & readback on intermediate catch-up frames for massive speedup
-                    dec.releaseOutputBuffer(outIdx, false)
-                    if (!isEosFlag && ptsUs > currentFramePtsUs) {
-                        currentFramePtsUs = ptsUs
+                        break
+                    } else {
+                        // Skip GL render & readback on intermediate catch-up frames
+                        dec.releaseOutputBuffer(outIdx, false)
+                        if (ptsUs > currentFramePtsUs) {
+                            currentFramePtsUs = ptsUs
+                        }
                     }
                 }
+
+                if (currentFramePtsUs >= targetUs - toleranceUs || outputEos) break
+                outIdx = dec.dequeueOutputBuffer(info, 0L)
             }
         }
 
@@ -263,13 +291,16 @@ class SequentialVideoFrameReader(
             return bmp
         }
 
-        // Reuse already rendered buffer when staying on same source frame (e.g. 24fps source exported at 30fps)
+        // Reuse already rendered frame when stepping on same source cadence (e.g., 24fps source exported at 30fps)
         synchronized(cacheLock) {
             val prev = lastBitmap
             if (prev != null && !prev.isRecycled && currentFramePtsUs >= 0L) {
                 return prev.copy(Bitmap.Config.ARGB_8888, false)
             }
         }
+
+        codecUnavailable = true
+        releaseCodecAndEglOnThread()
         return null
     }
 
@@ -277,9 +308,9 @@ class SequentialVideoFrameReader(
         val st = surfaceTexture ?: return false
         synchronized(frameSync) {
             var waited = 0L
-            while (!frameAvailable && !isReleased && waited < 250L) {
+            while (!frameAvailable && !isReleased && waited < 350L) {
                 val start = System.nanoTime()
-                runCatching { frameSync.wait(250L - waited) }
+                runCatching { frameSync.wait(350L - waited) }
                 waited += max(1L, (System.nanoTime() - start) / 1_000_000L)
             }
             if (!frameAvailable || isReleased) return false
