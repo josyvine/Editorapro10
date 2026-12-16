@@ -493,22 +493,22 @@ class QuickJsRunner(
             function("extractAudio") { args ->
                 val rawTarget = str(args, 0).lowercase()
                 when (rawTarget) {
-                    "ref", "reference" -> audioBufferToJsMap(refAudioBuffer, null)
-                    "custom", "music" -> audioBufferToJsMap(customAudioBuffer, null)
+                    "ref", "reference" -> audioBufferToJsMap(refAudioBuffer, null, "ref")
+                    "custom", "music" -> audioBufferToJsMap(customAudioBuffer, null, "custom")
                     else -> {
                         val clipIdx = parseClipIndex(str(args, 0)) ?: return@function null
                         val clip = clipsList.getOrNull(clipIdx)
                         if (clip != null && clip.hasAudio && clip.audioBuffer != null) {
-                            audioBufferToJsMap(clip.audioBuffer, clipIdx)
+                            audioBufferToJsMap(clip.audioBuffer, clipIdx, "clip:$clipIdx")
                         } else null
                     }
                 }
             }
             function("extractReferenceAudio") { _ ->
-                audioBufferToJsMap(refAudioBuffer, null)
+                audioBufferToJsMap(refAudioBuffer, null, "ref")
             }
             function("extractCustomAudio") { _ ->
-                audioBufferToJsMap(customAudioBuffer, null)
+                audioBufferToJsMap(customAudioBuffer, null, "custom")
             }
             function("clearAudioBuffer") { _ -> aiGeneratedAudioBuffer = null; null }
             function("setAudioFromClip") { args ->
@@ -516,9 +516,25 @@ class QuickJsRunner(
                 aiGeneratedAudioBuffer = clipsList.getOrNull(idx)?.audioBuffer
                 null
             }
+            function("setAudioFromSourceSlice") { args ->
+                val tag = str(args, 0)
+                val startSec = num(args, 1, 0f)
+                val endSec = num(args, 2, -1f)
+                val srcBuf = when {
+                    tag == "ref" -> refAudioBuffer
+                    tag == "custom" -> customAudioBuffer
+                    tag.startsWith("clip:") -> tag.removePrefix("clip:").toIntOrNull()?.let { clipsList.getOrNull(it)?.audioBuffer }
+                    else -> null
+                }
+                if (srcBuf != null) {
+                    val resolvedEnd = if (endSec < 0f || endSec.isInfinite()) srcBuf.durationSec else endSec
+                    aiGeneratedAudioBuffer = srcBuf.slice(startSec, resolvedEnd)
+                }
+                null
+            }
             function("setAudioSamples") { args ->
                 val bytes = args.getOrNull(0) as? ByteArray ?: return@function null
-                val sr = (args.getOrNull(1) as? Number)?.toInt()?.coerceAtLeast(8000) ?: 44100
+                val sr = (args.getOrNull(1) as? Number)?.toInt()?.coerceAtLeast(1000) ?: 44100
                 val ch = (args.getOrNull(2) as? Number)?.toInt()?.coerceAtLeast(1) ?: 1
                 val fb = ByteBuffer.wrap(bytes).order(ByteOrder.LITTLE_ENDIAN).asFloatBuffer()
                 val floats = FloatArray(fb.remaining())
@@ -603,25 +619,25 @@ class QuickJsRunner(
                 val startSec = num(args, 1, 0f)
                 val endSec = num(args, 2, -1f)
                 val lower = rawHandle.lowercase()
-                val buf = when (lower) {
-                    "ref", "reference" -> extractReferenceAudioRange(startSec, endSec)
-                    "custom", "music" -> extractCustomAudioRange(startSec, endSec)
+                when (lower) {
+                    "ref", "reference" -> audioBufferToJsMap(extractReferenceAudioRange(startSec, endSec), null, null)
+                    "custom", "music" -> audioBufferToJsMap(extractCustomAudioRange(startSec, endSec), null, null)
                     else -> {
                         val clipIdx = parseClipIndex(rawHandle)
-                        if (clipIdx != null) extractAudioRange(clipIdx, startSec, endSec) else null
+                        val buf = if (clipIdx != null) extractAudioRange(clipIdx, startSec, endSec) else null
+                        audioBufferToJsMap(buf, null, null)
                     }
                 }
-                audioBufferToJsMap(buf, null)
             }
             asyncFunction("extractReferenceAudioRange") { args ->
                 val startSec = num(args, 0, 0f)
                 val endSec = num(args, 1, -1f)
-                audioBufferToJsMap(extractReferenceAudioRange(startSec, endSec), null)
+                audioBufferToJsMap(extractReferenceAudioRange(startSec, endSec), null, null)
             }
             asyncFunction("extractCustomAudioRange") { args ->
                 val startSec = num(args, 0, 0f)
                 val endSec = num(args, 1, -1f)
-                audioBufferToJsMap(extractCustomAudioRange(startSec, endSec), null)
+                audioBufferToJsMap(extractCustomAudioRange(startSec, endSec), null, null)
             }
         }
     }
@@ -1124,7 +1140,7 @@ class QuickJsRunner(
             c2d.putBitmapAsSurface(key, copy)
             frameRingKeys.remove(key)
             frameRingKeys.addLast(key)
-            val limit = if (decodeMaxEdge <= 720) 24 else 18
+            val limit = if (isExportMode) 4 else if (decodeMaxEdge <= 720) 24 else 18
             while (frameRingKeys.size > limit) {
                 val oldKey = frameRingKeys.removeFirst()
                 if (oldKey != key) {
@@ -1192,45 +1208,55 @@ class QuickJsRunner(
     }
 
     override suspend fun getFrame(clipIndex: Int, timeSec: Float): String = withContext(Dispatchers.Default) {
-        clipSeekTimes[clipIndex] = timeSec
-        val isImg = clipsList.getOrNull(clipIndex)?.isImage == true
-        val ringKey = if (isImg) {
-            "__frame_${clipIndex}_img"
-        } else {
-            val qTick = (timeSec * 60f).roundToInt()
-            "__frame_${clipIndex}_$qTick"
+        val origPrio = if (isExportMode) Process.getThreadPriority(Process.myTid()) else Process.THREAD_PRIORITY_DEFAULT
+        if (isExportMode) {
+            runCatching { Process.setThreadPriority(Process.THREAD_PRIORITY_DISPLAY) }
         }
-        synchronized(frameRingLock) {
-            if (c2d.getBitmap(ringKey)?.let { !it.isRecycled } == true) {
-                return@withContext ringKey
+        try {
+            clipSeekTimes[clipIndex] = timeSec
+            val isImg = clipsList.getOrNull(clipIndex)?.isImage == true
+            val ringKey = if (isImg) {
+                "__frame_${clipIndex}_img"
+            } else {
+                val qTick = (timeSec * 60f).roundToInt()
+                "__frame_${clipIndex}_$qTick"
             }
-        }
-        val bmp = extractClipBitmapSync(clipIndex, timeSec)
-            ?: Bitmap.createBitmap(2, 2, Bitmap.Config.ARGB_8888)
-        val copy = if (isImg) {
-            bmp.copy(Bitmap.Config.ARGB_8888, true) ?: Bitmap.createBitmap(2, 2, Bitmap.Config.ARGB_8888)
-        } else if (bmp.isMutable && bmp.config == Bitmap.Config.ARGB_8888 && !bmp.isRecycled) {
-            bmp
-        } else if (!bmp.isRecycled) {
-            val c = bmp.copy(Bitmap.Config.ARGB_8888, true)
-            bmp.recycle()
-            c ?: Bitmap.createBitmap(2, 2, Bitmap.Config.ARGB_8888)
-        } else {
-            Bitmap.createBitmap(2, 2, Bitmap.Config.ARGB_8888)
-        }
-        synchronized(frameRingLock) {
-            c2d.putBitmapAsSurface(ringKey, copy)
-            frameRingKeys.remove(ringKey)
-            frameRingKeys.addLast(ringKey)
-            val limit = if (decodeMaxEdge <= 720) 24 else 18
-            while (frameRingKeys.size > limit) {
-                val oldKey = frameRingKeys.removeFirst()
-                if (oldKey != ringKey) {
-                    c2d.removeSurface(oldKey)
+            synchronized(frameRingLock) {
+                if (c2d.getBitmap(ringKey)?.let { !it.isRecycled } == true) {
+                    return@withContext ringKey
                 }
             }
+            val bmp = extractClipBitmapSync(clipIndex, timeSec)
+                ?: Bitmap.createBitmap(2, 2, Bitmap.Config.ARGB_8888)
+            val copy = if (isImg) {
+                bmp.copy(Bitmap.Config.ARGB_8888, true) ?: Bitmap.createBitmap(2, 2, Bitmap.Config.ARGB_8888)
+            } else if (bmp.isMutable && bmp.config == Bitmap.Config.ARGB_8888 && !bmp.isRecycled) {
+                bmp
+            } else if (!bmp.isRecycled) {
+                val c = bmp.copy(Bitmap.Config.ARGB_8888, true)
+                bmp.recycle()
+                c ?: Bitmap.createBitmap(2, 2, Bitmap.Config.ARGB_8888)
+            } else {
+                Bitmap.createBitmap(2, 2, Bitmap.Config.ARGB_8888)
+            }
+            synchronized(frameRingLock) {
+                c2d.putBitmapAsSurface(ringKey, copy)
+                frameRingKeys.remove(ringKey)
+                frameRingKeys.addLast(ringKey)
+                val limit = if (isExportMode) 4 else if (decodeMaxEdge <= 720) 24 else 18
+                while (frameRingKeys.size > limit) {
+                    val oldKey = frameRingKeys.removeFirst()
+                    if (oldKey != ringKey) {
+                        c2d.removeSurface(oldKey)
+                    }
+                }
+            }
+            ringKey
+        } finally {
+            if (isExportMode) {
+                runCatching { Process.setThreadPriority(origPrio) }
+            }
         }
-        ringKey
     }
 
     override fun drawCover(
@@ -1562,7 +1588,7 @@ class QuickJsRunner(
         aiGeneratedAudioBuffer = buffer
     }
 
-    private fun audioBufferToJsMap(buf: PcmAudioBuffer?, clipIdx: Int?): Map<String, Any>? {
+    private fun audioBufferToJsMap(buf: PcmAudioBuffer?, clipIdx: Int?, sourceTag: String?): Map<String, Any>? {
         if (buf == null) return null
         val ch = buf.channels.coerceAtLeast(1)
         val inFrames = buf.samples.size / ch
@@ -1571,13 +1597,14 @@ class QuickJsRunner(
         val outBytes: ByteArray
         val outSr: Int
         val outCh: Int
+        val maxTransferFloats = 8_000_000
 
-        if (buf.samples.size <= 16_000_000) {
+        if (buf.samples.size <= maxTransferFloats) {
             outBytes = floatArrayToBytes(buf.samples)
             outSr = buf.sampleRate
             outCh = ch
-        } else if (inFrames <= 16_000_000) {
-            // Downmix to mono at original full sample rate to prevent OOM on long tracks while preserving sample accuracy
+        } else if (inFrames <= maxTransferFloats) {
+            // Downmix to mono at original full sample rate to fit cleanly in QuickJS heap
             val mono = FloatArray(inFrames)
             for (i in 0 until inFrames) {
                 mono[i] = buf.samples[i * ch]
@@ -1586,21 +1613,21 @@ class QuickJsRunner(
             outSr = buf.sampleRate
             outCh = 1
         } else {
-            // Very long tracks (>6 minutes): downsample mono safely for full-track JS inspection
-            val maxFrames = 14_000_000
-            val step = ((inFrames + maxFrames - 1) / maxFrames).coerceAtLeast(1)
+            // Safe downsampled mono copy for arbitrarily long files (5m, 30m, 1h+) while keeping exact duration
+            val step = ((inFrames + maxTransferFloats - 1) / maxTransferFloats).coerceAtLeast(1)
             val outFrames = (inFrames + step - 1) / step
             val mono = FloatArray(outFrames)
             for (i in 0 until outFrames) {
                 mono[i] = buf.samples[(i * step) * ch]
             }
             outBytes = floatArrayToBytes(mono)
-            outSr = (buf.sampleRate / step).coerceAtLeast(8000)
+            outSr = (buf.sampleRate / step).coerceAtLeast(1000)
             outCh = 1
         }
 
         return buildMap {
             if (clipIdx != null) put("__audioClipIdx", clipIdx)
+            if (!sourceTag.isNullOrBlank()) put("__audioSourceTag", sourceTag)
             put("duration", buf.durationSec.toDouble())
             put("sampleRate", outSr)
             put("channels", outCh)
