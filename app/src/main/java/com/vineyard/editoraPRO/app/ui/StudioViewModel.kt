@@ -128,6 +128,7 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
     private var refAudioBuffer: PcmAudioBuffer? = null
     private var customAudioFile: File? = null
     private var customAudioBuffer: PcmAudioBuffer? = null
+    private var refLoadJob: Job? = null
     private var activeStageJob: Job? = null
     private var trackingJob: Job? = null
     private var playbackJob: Job? = null
@@ -1294,8 +1295,9 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
     // ---- Step 1: Reference Input & Analysis ----
 
     fun loadReferenceVideo(uri: Uri) {
-        viewModelScope.launch {
-            clearReference(silent = true)
+        refLoadJob?.cancel()
+        refLoadJob = viewModelScope.launch {
+            resetReferenceState(silent = true)
             try {
                 val (file, nameMime) = FrameExtractor.copyUriToCache(app, uri, "ref")
                 val meta = FrameExtractor.probeVideoMetadata(file)
@@ -1322,6 +1324,8 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                 } else {
                     appendLog("Reference audio decode skipped or silent track.")
                 }
+            } catch (ce: CancellationException) {
+                throw ce
             } catch (err: Throwable) {
                 appendLog("Reference load error: ${err.message}")
                 showToast("Failed to load reference: ${err.message}")
@@ -1349,6 +1353,12 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     fun clearReference(silent: Boolean = false) {
+        refLoadJob?.cancel()
+        refLoadJob = null
+        resetReferenceState(silent)
+    }
+
+    private fun resetReferenceState(silent: Boolean) {
         if (_uiState.value.isAnalyzingTracking && _uiState.value.trackingTargetLabel == "reference") {
             cancelTrackingAnalysis()
         }
@@ -1409,6 +1419,9 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
             tracker.start(this, "Preparing reference analysis...")
             syncCrashCheckpoint("Stage 1: Reference Analysis", inProgress = true, forceFlush = true)
             try {
+                if (_uiState.value.refSourceType == ReferenceSourceType.FILE && refAudioBuffer == null) {
+                    refLoadJob?.join()
+                }
                 val cur = _uiState.value
                 val isYt = cur.refSourceType == ReferenceSourceType.YOUTUBE
                 var storyboard = cur.refStoryboardB64
@@ -2223,6 +2236,9 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
             tracker.start(this, "Compiling imported script offline (No API)...")
             syncCrashCheckpoint("Stage 2: Offline Script Import", inProgress = true, forceFlush = true)
             try {
+                if (_uiState.value.refSourceType == ReferenceSourceType.FILE && refAudioBuffer == null) {
+                    refLoadJob?.join()
+                }
                 val cur = _uiState.value
                 val isImageMode = cur.outputMode == OutputMode.IMAGE
                 val imgFormat = resolveTargetImageFormat(cur.userClips)
@@ -2341,8 +2357,9 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                     appendLog("Offline image edit ready (${canvasW}x${canvasH}, format=${imgFormat.label}).")
                     showToast("Offline image ready (No API)!")
                 } else {
+                    val (_, activeSourceLabel) = resolveActiveAudioSelection()
                     tracker.finish("Offline script ready! Tap Next: Render → to preview & export.", true)
-                    appendLog("Offline script ready (${canvasW}x${canvasH}, ${"%.2f".format(durationSec)}s, refAudio=${refAudioBuffer != null}, customAudio=${customAudioBuffer != null}, scriptAudio=${services.quickJsRunner.aiGeneratedAudioBuffer != null}).")
+                    appendLog("Offline script ready (${canvasW}x${canvasH}, ${"%.2f".format(durationSec)}s, refAudio=${refAudioBuffer != null}, customAudio=${customAudioBuffer != null}, scriptAudio=${services.quickJsRunner.aiGeneratedAudioBuffer != null}, activeAudio=$activeSourceLabel).")
                     showToast("Offline script ready (No API)!")
                 }
             } catch (e: CancellationException) {
@@ -2388,6 +2405,9 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
             tracker.start(this, "Preparing $startModeLabel...")
             syncCrashCheckpoint("Stage 2: Edit Generation (${st.outputMode.label})", inProgress = true, forceFlush = true)
             try {
+                if (_uiState.value.refSourceType == ReferenceSourceType.FILE && refAudioBuffer == null) {
+                    refLoadJob?.join()
+                }
                 val cur = _uiState.value
                 val isImageMode = cur.outputMode == OutputMode.IMAGE
                 val imgFormat = resolveTargetImageFormat(cur.userClips)
@@ -2961,8 +2981,8 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
             }
             syncCrashCheckpoint("Stage 3: Fast Preview Proxy", inProgress = true, forceFlush = true)
             try {
-                val activeAudio = getActiveAudioBuffer()
-                appendLog("Building fast playable preview proxy (480px @ 15fps, audio=${activeAudio != null}, pins=${pinsSnapshot.size})...")
+                val (activeAudio, audioSource) = resolveActiveAudioSelection()
+                appendLog("Building fast playable preview proxy (480px @ 15fps, audio=${activeAudio != null} [$audioSource], pins=${pinsSnapshot.size})...")
                 services.quickJsRunner.setActiveMaskPins(pinsSnapshot)
                 services.quickJsRunner.setCaptureRawMaskSnapshot(false)
                 services.quickJsRunner.setExportMode(true)
@@ -3224,7 +3244,12 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
             tracker.start(this, "Inspecting render...")
             syncCrashCheckpoint("Stage 3: Manual AI Auto-Fix", inProgress = true, forceFlush = true)
             try {
+                if (_uiState.value.refSourceType == ReferenceSourceType.FILE && refAudioBuffer == null) {
+                    refLoadJob?.join()
+                }
                 val cur = _uiState.value
+                services.quickJsRunner.setReferenceAudioSource(cur.refFile, refAudioBuffer)
+                services.quickJsRunner.setCustomAudioSource(customAudioFile, customAudioBuffer)
                 val isImageMode = cur.outputMode == OutputMode.IMAGE
                 val hasRef = cur.refAnalysis != null
                 val rawFeedback = cur.qaFeedbackInput.trim()
@@ -3535,8 +3560,8 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
             }
             syncCrashCheckpoint("Stage 3: Hardware MP4 Export", inProgress = true, forceFlush = true)
             try {
-                val activeAudio = getActiveAudioBuffer()
-                appendLog("Starting deterministic hardware MP4 export (${st.canvasWidth}x${st.canvasHeight} @ ${st.exportFps}fps, audio=${activeAudio != null}, pins=${pinsSnapshot.size}, watermark=$withWatermark)...")
+                val (activeAudio, audioSource) = resolveActiveAudioSelection()
+                appendLog("Starting deterministic hardware MP4 export (${st.canvasWidth}x${st.canvasHeight} @ ${st.exportFps}fps, audio=${activeAudio != null} [$audioSource], pins=${pinsSnapshot.size}, watermark=$withWatermark)...")
                 services.quickJsRunner.setActiveMaskPins(pinsSnapshot)
                 services.quickJsRunner.setCaptureRawMaskSnapshot(false)
                 services.quickJsRunner.setExportMode(true)
@@ -3782,8 +3807,99 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     private fun getActiveAudioBuffer(): PcmAudioBuffer? {
-        if (!_uiState.value.includeAudioTrack) return null
-        return services.quickJsRunner.aiGeneratedAudioBuffer ?: customAudioBuffer ?: refAudioBuffer
+        return resolveActiveAudioSelection().first
+    }
+
+    private fun resolveActiveAudioSelection(): Pair<PcmAudioBuffer?, String> {
+        val st = _uiState.value
+        if (!st.includeAudioTrack) return null to "disabled"
+
+        val scriptBuf = services.quickJsRunner.aiGeneratedAudioBuffer
+            ?.takeIf { it.samples.isNotEmpty() && it.durationSec > 0.05f }
+        val customBuf = customAudioBuffer
+            ?.takeIf { it.samples.isNotEmpty() && it.durationSec > 0.05f }
+        val refBuf = refAudioBuffer
+            ?.takeIf { it.samples.isNotEmpty() && it.durationSec > 0.05f }
+
+        if (customBuf != null) {
+            return if (scriptBuf != null && shouldUseScriptAudioWithCustom(st.extraNotes, st.pipelineCodeText)) {
+                val label = if (isCustomAudioTrimmedInCode(st.pipelineCodeText)) {
+                    "script/trimmed-custom"
+                } else {
+                    "script/user-override"
+                }
+                scriptBuf to label
+            } else {
+                customBuf to "custom"
+            }
+        }
+
+        if (refBuf != null) {
+            return if (scriptBuf != null && shouldUseScriptAudioWithReference(st.extraNotes, st.pipelineCodeText)) {
+                val label = if (isReferenceAudioTrimmedInCode(st.pipelineCodeText)) {
+                    "script/trimmed-reference"
+                } else {
+                    "script/user-override"
+                }
+                scriptBuf to label
+            } else {
+                refBuf to "reference"
+            }
+        }
+
+        return if (scriptBuf != null) {
+            scriptBuf to "script/clip-or-synth"
+        } else {
+            null to "none"
+        }
+    }
+
+    private fun isReferenceAudioTrimmedInCode(pipelineCode: String): Boolean {
+        if (pipelineCode.isBlank()) return false
+        return Regex("""\bextractReferenceAudio(?:Range)?\s*\(""").containsMatchIn(pipelineCode) ||
+            Regex("""\bsetAudioFromSourceSlice\s*\(\s*['"](?:ref|reference)['"]""", RegexOption.IGNORE_CASE)
+                .containsMatchIn(pipelineCode)
+    }
+
+    private fun isCustomAudioTrimmedInCode(pipelineCode: String): Boolean {
+        if (pipelineCode.isBlank()) return false
+        return Regex("""\bextractCustomAudio(?:Range)?\s*\(""").containsMatchIn(pipelineCode) ||
+            Regex("""\bsetAudioFromSourceSlice\s*\(\s*['"]custom['"]""", RegexOption.IGNORE_CASE)
+                .containsMatchIn(pipelineCode)
+    }
+
+    private fun shouldUseScriptAudioWithReference(prompt: String, pipelineCode: String): Boolean {
+        if (isReferenceAudioTrimmedInCode(pipelineCode)) return true
+        if (prompt.isBlank()) return false
+        return Regex(
+            """\b(mute|disable|remove|no|without|replace|override|ignore|skip|drop)\s+(the\s+)?(ref|reference)(\s+video)?\s+(audio|sound|music|track)\b""",
+            RegexOption.IGNORE_CASE
+        ).containsMatchIn(prompt) ||
+            Regex(
+                """\b(use|keep|include|preserve|extract|with|retain|prefer)\s+(the\s+)?((my|user|uploaded)\s+(video'?s?\s+|clip'?s?\s+)?|clip(\s*#?\d+)?'?s?\s+|its\s+(own\s+)?)(audio|sound|voice|dialogue|speech|mic)\b""",
+                RegexOption.IGNORE_CASE
+            ).containsMatchIn(prompt) ||
+            Regex(
+                """\b(audio|sound|voice|dialogue)\s+(from|of)\s+(the\s+)?(my|user|uploaded|clip|clips|input)\b""",
+                RegexOption.IGNORE_CASE
+            ).containsMatchIn(prompt) ||
+            Regex(
+                """\b(synthesize|generate)\s+(custom\s+|new\s+|bg\s+|background\s+)?(audio|music|beat|beats|sound)\b""",
+                RegexOption.IGNORE_CASE
+            ).containsMatchIn(prompt)
+    }
+
+    private fun shouldUseScriptAudioWithCustom(prompt: String, pipelineCode: String): Boolean {
+        if (isCustomAudioTrimmedInCode(pipelineCode)) return true
+        if (prompt.isBlank()) return false
+        return Regex(
+            """\b(mute|disable|remove|no|without|replace|override|ignore|skip|drop)\s+(the\s+)?(custom|imported)(\s+audio|\s+music|\s+track)?\b""",
+            RegexOption.IGNORE_CASE
+        ).containsMatchIn(prompt) ||
+            Regex(
+                """\b(use|keep|include|preserve|extract|with|retain|prefer)\s+(the\s+)?((my|user|uploaded)\s+(video'?s?\s+|clip'?s?\s+)?|clip(\s*#?\d+)?'?s?\s+|its\s+(own\s+)?)(audio|sound|voice|dialogue|speech|mic)\b""",
+                RegexOption.IGNORE_CASE
+            ).containsMatchIn(prompt)
     }
 
     private fun computeCanvasSize(aw: Int, ah: Int, maxEdge: Int): Pair<Int, Int> {
@@ -3923,6 +4039,7 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
 
     override fun onCleared() {
         super.onCleared()
+        refLoadJob?.cancel()
         activeStageJob?.cancel()
         trackingJob?.cancel()
         seekJob?.cancel()
