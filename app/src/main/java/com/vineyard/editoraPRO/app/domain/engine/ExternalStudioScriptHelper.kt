@@ -69,7 +69,11 @@ object ExternalStudioScriptHelper {
                 "REFERENCE VIDEO TELEMETRY (loaded in app: \"$refName\", ${refWidth}x${refHeight}, ${"%.2f".format(refDurationSec)}s, hasAudio=$refHasAudio):",
                 if (refSceneCuts.isNotEmpty()) "  Detected visual cuts (sec): $refSceneCuts" else null,
                 if (refBeats.isNotEmpty()) "  Detected audio beats (sec): $refBeats" else null,
-                "  Note: Reference Video audio is directly accessible to scripts via `await runtime.extractReferenceAudio()` or `await runtime.extractReferenceAudioRange(startSec, endSec)` (no duration limit). If your script does NOT call `runtime.setAudioBuffer(...)`, the app plays the full Reference Audio automatically (when Include Audio Track is ON)."
+                if (refHasAudio) {
+                    "  Note: Reference Video audio IS the PRIMARY DEFAULT SOUNDTRACK for this edit (automatically supplied by the app even when user images or user video clips are uploaded and visually trimmed in `editPlan`). Leave `runtime.setAudioBuffer(...)` UNCALLED to play the full Reference Audio! Only call `await runtime.extractReferenceAudioRange(startSec, endSec)` + `runtime.setAudioBuffer(ab)` if the user explicitly asks to trim the Reference Video/audio. Do NOT extract user clip audio (`clips[idx]`) or synthesize `OfflineAudioContext` audio unless the user prompt EXPLICITLY asks to replace Reference Audio with user clip audio!"
+                } else {
+                    "  Note: The Reference Video loaded in app has NO playable audio track (`hasAudio=false`)."
+                }
             ).joinToString("\n")
         } else {
             listOf(
@@ -82,24 +86,40 @@ object ExternalStudioScriptHelper {
         val audioBlock = if (outputMode == OutputMode.IMAGE) {
             "AUDIO: None (Still Image Mode — skip audio extraction and synthesis)."
         } else {
-            val customHeader = if (customAudioDurationSec > 0.05f) {
-                "CUSTOM AUDIO ATTACHED IN APP: \"$customAudioName\" (${"%.2f".format(customAudioDurationSec)}s, unlimited duration), beats(sec)=$customAudioBeats\n\n"
+            val hasCustomAudio = customAudioDurationSec > 0.05f
+            val hasActiveRefAudio = refLoadedInApp && refHasAudio
+            val customHeader = if (hasCustomAudio) {
+                "CUSTOM AUDIO ATTACHED IN APP (PRIMARY TRACK): \"$customAudioName\" (${"%.2f".format(customAudioDurationSec)}s, unlimited duration), beats(sec)=$customAudioBeats\n\n"
             } else {
                 ""
             }
-            customHeader + listOf(
+            val priorityRules = when {
+                hasCustomAudio -> listOf(
+                    "  1. CUSTOM AUDIO IS PRIMARY: Leave `runtime.setAudioBuffer(...)` UNCALLED to use the full uncut Custom Audio track automatically.",
+                    "  2. TRIMMING CUSTOM AUDIO: If the user prompt asks to trim/cut Custom Audio to `[startSec, endSec]`, extract `const ab = await runtime.extractCustomAudioRange(startSec, endSec);` and call `if (ab) runtime.setAudioBuffer(ab);`.",
+                    "  3. USER CLIP AUDIO OVERRIDE ONLY IF EXPLICITLY REQUESTED: Do NOT extract `clips[idx]` audio or synthesize `OfflineAudioContext` audio over Custom Audio unless the user prompt EXPLICITLY asks to replace Custom Audio with a user video clip's own audio!"
+                )
+                hasActiveRefAudio -> listOf(
+                    "  1. REFERENCE VIDEO AUDIO IS PRIMARY (DEFAULT): Leave `runtime.setAudioBuffer(...)` UNCALLED so the app automatically supplies the Step 1 Reference Video's audio — even when user images OR user video clips (`hasAudio=true`) are uploaded and visually trimmed in `editPlan`!",
+                    "  2. TRIMMING REFERENCE AUDIO: ONLY if the user prompt asks to trim/cut the Reference Video or its audio to `[startSec, endSec]`, extract `const ab = await runtime.extractReferenceAudioRange(startSec, endSec);` and call `if (ab) runtime.setAudioBuffer(ab);`.",
+                    "  3. USER CLIP AUDIO ONLY IF EXPLICITLY REQUESTED: ONLY call `await runtime.extractAudioRange(clips[idx], startSec, endSec)` + `runtime.setAudioBuffer(ab)` if the user prompt EXPLICITLY asks to use/keep a user video clip's own audio instead of the Reference Video's audio (or asks to mute/replace reference audio)! NEVER extract user clip audio just because a user video was visually cut/trimmed in `editPlan`, and NEVER overwrite Reference Video audio with `OfflineAudioContext` synth audio!"
+                )
+                else -> listOf(
+                    "  1. USER VIDEO CLIP AUDIO TRIMMING: When trimming a user video clip `[inSec, outSec]` with its original audio (`hasAudio=true`), extract the matching `[inSec, outSec]` range via `const ab = await runtime.extractAudioRange(clips[idx], inSec, outSec);` and call `if (ab) runtime.setAudioBuffer(ab);` so audio matches the trimmed visuals 1:1 (you can apply short fade-in/fade-out via `OfflineAudioContext` if desired).",
+                    "  2. CUSTOM / REFERENCE AUDIO FALLBACK: If Step 2A Custom Audio or Step 1 Reference Audio is attached in the app and the user wants the full uncut track, leave `setAudioBuffer` uncalled (or extract a slice with `extractCustomAudioRange` / `extractReferenceAudioRange` if trimming).",
+                    "  3. SYNTHESIZED BEAT FALLBACK: Only if NO Reference Audio, NO Custom Audio, and NO user clip audio are used AND the edit needs beat-synced rhythm (e.g. photo collage / procedural animation), synthesize a beat track via `OfflineAudioContext` and pass it to `runtime.setAudioBuffer(...)`."
+                )
+            }
+
+            customHeader + (listOf(
                 "AUDIO RESOLUTION, UNLIMITED DURATION & ON-THE-FLY TRIMMING (NO 90s LIMIT):",
                 "- UNLIMITED AUDIO LENGTH: The engine has NO fixed 90s or 300s cap. Full audio of ANY duration (e.g., 5m, 15m, 1h+) is supported.",
                 "- ON-THE-FLY AUDIO TRIMMING APIs (usable inside `async function init(clips)`):",
                 "  * User Video Clip audio: `const ab = await runtime.extractAudioRange(clips[idx], startSec, endSec);` (or `await runtime.extractAudio(clips[idx], startSec, endSec)` / `runtime.sliceAudioBuffer(fullBuf, startSec, endSec)`). Each returned AudioBuffer supports `.sampleRate`, `.duration`, `.numberOfChannels`, `.getChannelData(ch)`, and `.slice(s, e)`.",
                 "  * Step 1 Reference Video audio: `const ab = await runtime.extractReferenceAudioRange(startSec, endSec);` (or `await runtime.extractReferenceAudio(startSec, endSec)`).",
                 "  * Step 2A Custom Attached Music/Audio: `const ab = await runtime.extractCustomAudioRange(startSec, endSec);` (or `await runtime.extractCustomAudio(startSec, endSec)`).",
-                "- PRIORITY & PLAYBACK RULES:",
-                "  1. Whenever the user prompt requests trimming/cutting a specific timeline or time range from a video clip, Step 1 Reference Video, or Step 2A Custom Audio, you MUST extract/slice that exact `[startSec, endSec]` range and register it via `runtime.setAudioBuffer(ab)`. Calling `runtime.setAudioBuffer(...)` ALWAYS takes priority over the uncut Reference/Custom track!",
-                "  2. When trimming a user video clip `[inSec, outSec]` with its original audio, ALWAYS extract the matching `[inSec, outSec]` range via `await runtime.extractAudioRange(clip, inSec, outSec)` and call `runtime.setAudioBuffer(ab)` so audio matches the trimmed visuals 1:1 (you can apply short fade-in/fade-out via `OfflineAudioContext` if desired).",
-                "  3. If Step 2A Custom Audio or Step 1 Reference Audio is attached AND the user wants the entire uncut track from 0:00, you do not need to call `setAudioBuffer` (the app falls back to it automatically when Include Audio Track is ON).",
-                "  4. If NO user audio is used AND the edit needs beat-synced rhythm (e.g. photo collage / procedural animation), synthesize a beat track via `OfflineAudioContext` and pass it to `runtime.setAudioBuffer(...)`."
-            ).joinToString("\n")
+                "- PRIORITY & PLAYBACK RULES:"
+            ) + priorityRules).joinToString("\n")
         }
 
         val hasTracking = refTracking != null || userClipTracking.isNotEmpty()
