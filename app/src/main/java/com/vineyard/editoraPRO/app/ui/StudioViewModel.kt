@@ -90,6 +90,7 @@ import java.util.Date
 import java.util.Locale
 import java.util.UUID
 import java.util.concurrent.atomic.AtomicLong
+import java.util.concurrent.atomic.AtomicReference
 import java.util.zip.ZipInputStream
 import kotlin.math.ceil
 import kotlin.math.max
@@ -2939,7 +2940,7 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
         val initialStatus = "Preparing fast playable preview proxy..."
         val lastStatusEmitMs = AtomicLong(0L)
         val lastFrameEmitMs = AtomicLong(0L)
-        @Volatile var lastStatusMsg = initialStatus
+        val lastStatusMsg = AtomicReference(initialStatus)
 
         previewProxyJob = exportCoordinator.launchTask(
             kind = BackgroundTaskKind.PREVIEW_PROXY,
@@ -2973,9 +2974,9 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                     audioBuffer = activeAudio,
                     onProgress = { prog, msg ->
                         val now = SystemClock.elapsedRealtime()
-                        val msgChanged = msg != lastStatusMsg
+                        val msgChanged = msg != lastStatusMsg.get()
                         if (msgChanged || prog >= 0.99f || (now - lastStatusEmitMs.get()) >= 250L) {
-                            lastStatusMsg = msg
+                            lastStatusMsg.set(msg)
                             lastStatusEmitMs.set(now)
                             _uiState.update { it.copy(previewProxyProgress = prog, previewProxyStatusText = msg) }
                             exportCoordinator.reportProgress(progress = prog, statusText = msg)
@@ -3510,7 +3511,7 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
         val initialEtaTxt = "Calculating..."
         val lastStatusEmitMs = AtomicLong(0L)
         val lastFrameEmitMs = AtomicLong(0L)
-        @Volatile var lastStatusMsg = "Preparing hardware encoder..."
+        val lastStatusMsg = AtomicReference("Preparing hardware encoder...")
 
         exportJob = exportCoordinator.launchTask(
             kind = BackgroundTaskKind.VIDEO_EXPORT,
@@ -3553,9 +3554,9 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                     },
                     onProgress = { prog, msg ->
                         val now = SystemClock.elapsedRealtime()
-                        val msgChanged = msg != lastStatusMsg
+                        val msgChanged = msg != lastStatusMsg.get()
                         if (msgChanged || prog >= 0.99f || (now - lastStatusEmitMs.get()) >= 250L) {
-                            lastStatusMsg = msg
+                            lastStatusMsg.set(msg)
                             lastStatusEmitMs.set(now)
                             _uiState.update { it.copy(exportProgress = prog, exportStatusText = msg) }
                             exportCoordinator.reportProgress(progress = prog, statusText = msg)
