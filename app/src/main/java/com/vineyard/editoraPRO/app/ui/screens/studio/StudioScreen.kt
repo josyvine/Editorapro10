@@ -73,6 +73,7 @@ fun StudioScreen(
     onSaveToGallery: () -> Unit,
     onNavigateToSettings: () -> Unit,
     onSelectStep2SubStep: (Int) -> Unit = {},
+    onToggleOptionsPromptExpanded: () -> Unit = {},
     onSortUserClipsByName: () -> Unit = {},
     onMoveUserClip: (Int, Int) -> Unit = { _, _ -> },
     onBuildExternalPrompt: () -> String = { "" },
@@ -103,6 +104,7 @@ fun StudioScreen(
     onExportImageWithWatermark: (Boolean) -> Unit = {},
     onWatchAdForCleanExports: (Activity, OutputMode?) -> Unit = { _, _ -> },
     onPreloadRewardedAd: () -> Unit = {},
+    onOptimizeBackgroundExport: () -> Unit = {},
     onToggleQrGenerationEnabled: () -> Unit = {},
     onOpenQrGallery: () -> Unit = {},
     onCloseQrGallery: () -> Unit = {},
@@ -159,6 +161,7 @@ fun StudioScreen(
                 onNextStep = { onSelectWizardStep(3) },
                 onNavigateToSettings = onNavigateToSettings,
                 onSelectStep2SubStep = onSelectStep2SubStep,
+                onToggleOptionsPromptExpanded = onToggleOptionsPromptExpanded,
                 onSortUserClipsByName = onSortUserClipsByName,
                 onMoveUserClip = onMoveUserClip,
                 onBuildExternalPrompt = onBuildExternalPrompt,
@@ -202,7 +205,8 @@ fun StudioScreen(
                 onExportVideoWithWatermark = onExportVideoWithWatermark,
                 onExportImageWithWatermark = onExportImageWithWatermark,
                 onWatchAdForCleanExports = onWatchAdForCleanExports,
-                onPreloadRewardedAd = onPreloadRewardedAd
+                onPreloadRewardedAd = onPreloadRewardedAd,
+                onOptimizeBackgroundExport = onOptimizeBackgroundExport
             )
         }
     }
