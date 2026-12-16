@@ -4,6 +4,7 @@ import android.net.Uri
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
@@ -27,6 +28,9 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.ArrowDropDown
 import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.KeyboardArrowDown
+import androidx.compose.material.icons.filled.KeyboardArrowUp
+import androidx.compose.material.icons.outlined.DeleteOutline
 import androidx.compose.material.icons.outlined.MusicNote
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
@@ -76,9 +80,12 @@ import com.vineyard.editoraPRO.app.ui.theme.EditoraAccent
 import com.vineyard.editoraPRO.app.ui.theme.EditoraAccentCyan
 import com.vineyard.editoraPRO.app.ui.theme.EditoraAccentIndigo
 import com.vineyard.editoraPRO.app.ui.theme.EditoraBorder
+import com.vineyard.editoraPRO.app.ui.theme.EditoraDangerText
+import com.vineyard.editoraPRO.app.ui.theme.EditoraMonoStyle
 import com.vineyard.editoraPRO.app.ui.theme.EditoraSuccessGreen
 import com.vineyard.editoraPRO.app.ui.theme.EditoraSurface
 import com.vineyard.editoraPRO.app.ui.theme.EditoraSurface2
+import com.vineyard.editoraPRO.app.ui.theme.EditoraTerminalBg
 import com.vineyard.editoraPRO.app.ui.theme.EditoraTextMuted
 import com.vineyard.editoraPRO.app.ui.theme.EditoraTextPrimary
 import java.util.Locale
@@ -99,6 +106,7 @@ fun Step2MediaPromptPane(
     onNextStep: () -> Unit,
     onNavigateToSettings: () -> Unit,
     onSelectStep2SubStep: (Int) -> Unit = {},
+    onToggleOptionsPromptExpanded: () -> Unit = {},
     onSortUserClipsByName: () -> Unit = {},
     onMoveUserClip: (Int, Int) -> Unit = { _, _ -> },
     onBuildExternalPrompt: () -> String = { "" },
@@ -384,72 +392,97 @@ fun Step2MediaPromptPane(
                     }
                 }
 
-                // Custom audio bar
+                // Custom audio bar — safely constrains long filenames so tapping to replace & Delete icon always remain visible
+                val hasCustomAudio = state.customAudioName.isNotBlank()
                 Surface(
                     modifier = Modifier.fillMaxWidth(),
                     shape = RoundedCornerShape(12.dp),
                     color = EditoraSurface2,
-                    border = BorderStroke(1.dp, EditoraBorder)
+                    border = BorderStroke(
+                        width = 1.dp,
+                        color = if (hasCustomAudio) EditoraSuccessGreen.copy(alpha = 0.45f) else EditoraBorder
+                    )
                 ) {
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .defaultMinSize(minHeight = 48.dp)
-                            .padding(horizontal = 10.dp, vertical = 4.dp),
+                            .defaultMinSize(minHeight = 52.dp)
+                            .padding(start = 10.dp, end = 4.dp, top = 4.dp, bottom = 4.dp),
                         verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
                     ) {
                         Row(
                             modifier = Modifier
                                 .weight(1f)
                                 .defaultMinSize(minHeight = 48.dp)
+                                .clip(RoundedCornerShape(8.dp))
                                 .testTag("attach_audio_button")
                                 .clickable(role = Role.Button) {
                                     pickAudioLauncher.launch(arrayOf("audio/*", "video/*"))
-                                },
+                                }
+                                .padding(horizontal = 4.dp, vertical = 4.dp),
                             verticalAlignment = Alignment.CenterVertically
                         ) {
                             Icon(
                                 imageVector = Icons.Outlined.MusicNote,
-                                contentDescription = "Attach custom music or audio",
-                                tint = EditoraAccentCyan,
-                                modifier = Modifier.size(16.dp)
+                                contentDescription = if (hasCustomAudio) "Change attached audio" else "Attach custom music or audio",
+                                tint = if (hasCustomAudio) EditoraSuccessGreen else EditoraAccentCyan,
+                                modifier = Modifier.size(18.dp)
                             )
-                            Spacer(modifier = Modifier.width(6.dp))
-                            Text(
-                                text = "+ Attach Music / Audio (Optional)",
-                                color = EditoraAccentCyan,
-                                fontSize = 12.sp,
-                                fontWeight = FontWeight.SemiBold,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis
-                            )
+                            Spacer(modifier = Modifier.width(8.dp))
+                            if (hasCustomAudio) {
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(
+                                        text = state.customAudioName,
+                                        color = EditoraSuccessGreen,
+                                        fontSize = 12.sp,
+                                        fontWeight = FontWeight.SemiBold,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                        modifier = Modifier.testTag("custom_audio_badge")
+                                    )
+                                    Text(
+                                        text = "${String.format(Locale.US, "%.1fs", state.customAudioDurationSec)} • Tap to change audio",
+                                        color = EditoraTextMuted,
+                                        fontSize = 10.5.sp,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                }
+                            } else {
+                                Text(
+                                    text = "+ Attach Music / Audio (Optional)",
+                                    color = EditoraAccentCyan,
+                                    fontSize = 12.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
                         }
 
-                        StatusPill(
-                            text = if (state.customAudioName.isNotBlank()) {
-                                "${state.customAudioName} (${String.format(Locale.US, "%.1fs", state.customAudioDurationSec)})"
-                            } else {
-                                "None"
-                            },
-                            tone = if (state.customAudioName.isNotBlank()) PillTone.READY else PillTone.NEUTRAL,
-                            modifier = Modifier.testTag("custom_audio_badge")
-                        )
-
-                        if (state.customAudioName.isNotBlank()) {
+                        if (hasCustomAudio) {
                             IconButton(
                                 onClick = onClearCustomAudio,
                                 modifier = Modifier
-                                    .size(48.dp)
+                                    .size(44.dp)
                                     .testTag("clear_audio_button")
                             ) {
                                 Icon(
-                                    imageVector = Icons.Filled.Close,
-                                    contentDescription = "Clear attached audio",
-                                    tint = EditoraTextPrimary,
-                                    modifier = Modifier.size(16.dp)
+                                    imageVector = Icons.Outlined.DeleteOutline,
+                                    contentDescription = "Delete attached audio",
+                                    tint = EditoraDangerText,
+                                    modifier = Modifier.size(20.dp)
                                 )
                             }
+                        } else {
+                            StatusPill(
+                                text = "None",
+                                tone = PillTone.NEUTRAL,
+                                modifier = Modifier
+                                    .padding(end = 6.dp)
+                                    .testTag("custom_audio_badge")
+                            )
                         }
                     }
                 }
@@ -475,194 +508,257 @@ fun Step2MediaPromptPane(
                 )
             }
         } else {
-            // Sub-Page 2: Audio / QA Toggles + AI Prompt + Build Edit + Live Monitor
+            // Sub-Page 2: Collapsible Options & AI Prompt + Build Edit + Live Monitor
             EditoraCard {
                 CardStepHeader(
                     stepNumber = "2",
                     title = "Options & AI Prompt",
                     pillText = "${state.userClips.size} item${if (state.userClips.size == 1) "" else "s"}",
                     pillTone = if (state.userClips.isNotEmpty() || state.extraNotes.trim().isNotEmpty()) PillTone.READY else PillTone.NEUTRAL,
-                    pillTag = "clips_badge"
-                )
-
-                ToggleSettingRow(
-                    label = "Include Audio Track (Ref / Custom / AI)",
-                    checked = state.includeAudioTrack,
-                    onCheckedChange = onToggleIncludeAudio,
-                    testTag = "use_ref_audio_toggle"
-                )
-
-                ToggleSettingRow(
-                    label = "Auto Visual QA & Self-Fix (Style Check)",
-                    checked = state.autoVisualQa,
-                    onCheckedChange = onToggleAutoVisualQa,
-                    testTag = "auto_visual_qa_toggle"
-                )
-
-                if (hasAnyTracking) {
-                    ToggleSettingRow(
-                        label = "Attach Object Tracking Data to Prompts",
-                        checked = state.includeTrackingInPrompts,
-                        onCheckedChange = onToggleIncludeTracking,
-                        testTag = "include_tracking_toggle"
-                    )
-                }
-
-                EditoraTextField(
-                    value = state.extraNotes,
-                    onValueChange = onExtraNotesChanged,
-                    placeholder = "AI Prompt / Guidance (e.g. 'Place photos inside exact tile grid size, make tiles mirror-like, add an animated piano on screen' OR without reference: 'Create an anime style piano animation for video')",
-                    singleLine = false,
-                    minLines = 3,
-                    maxLines = 5,
-                    testTag = "extra_notes_input"
-                )
-
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    // Split Gradient Button: Main Action + Extreme Right Dropdown
-                    val splitShape = RoundedCornerShape(12.dp)
-                    val gradientBrush = Brush.linearGradient(listOf(EditoraAccent, EditoraAccentIndigo))
-                    var modeDropdownExpanded by remember { mutableStateOf(false) }
-
-                    Surface(
-                        shape = splitShape,
-                        color = Color.Transparent,
-                        modifier = Modifier
-                            .weight(1f)
-                            .defaultMinSize(minHeight = 48.dp)
-                            .clip(splitShape)
-                            .background(brush = gradientBrush, alpha = if (canBuild) 1f else 0.42f)
-                    ) {
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .height(48.dp),
-                            verticalAlignment = Alignment.CenterVertically
+                    pillTag = "clips_badge",
+                    trailingContent = {
+                        Surface(
+                            shape = RoundedCornerShape(8.dp),
+                            color = EditoraSurface2,
+                            border = BorderStroke(1.dp, EditoraBorder)
                         ) {
-                            // Left Area: Main trigger action
-                            Box(
+                            IconButton(
+                                onClick = onToggleOptionsPromptExpanded,
                                 modifier = Modifier
-                                    .weight(1f)
-                                    .fillMaxHeight()
-                                    .testTag("build_edit_button")
-                                    .clickable(
-                                        enabled = canBuild,
-                                        role = Role.Button,
-                                        interactionSource = remember { MutableInteractionSource() },
-                                        indication = ripple(bounded = true, color = Color.White)
-                                    ) { onBuildEdit() }
-                                    .padding(start = 14.dp, end = 6.dp),
-                                contentAlignment = Alignment.CenterStart
+                                    .size(32.dp)
+                                    .testTag("options_prompt_toggle_btn")
                             ) {
-                                Text(
-                                    text = "AI Plan & Generate Live Edit",
-                                    color = if (canBuild) Color.White else Color.White.copy(alpha = 0.5f),
-                                    fontSize = 13.sp,
-                                    fontWeight = FontWeight.Bold,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis
+                                Icon(
+                                    imageVector = if (state.isOptionsPromptExpanded) {
+                                        Icons.Filled.KeyboardArrowUp
+                                    } else {
+                                        Icons.Filled.KeyboardArrowDown
+                                    },
+                                    contentDescription = if (state.isOptionsPromptExpanded) {
+                                        "Minimize Options & AI Prompt"
+                                    } else {
+                                        "Expand Options & AI Prompt"
+                                    },
+                                    tint = EditoraAccentCyan,
+                                    modifier = Modifier.size(18.dp)
                                 )
-                            }
-
-                            // Subtle vertical separator
-                            Box(
-                                modifier = Modifier
-                                    .width(1.dp)
-                                    .height(24.dp)
-                                    .background(Color.White.copy(alpha = 0.28f))
-                            )
-
-                            // Extreme Right Area: Mode Dropdown Selector
-                            Box(
-                                modifier = Modifier
-                                    .fillMaxHeight()
-                                    .testTag("output_mode_selector_button")
-                                    .clickable(
-                                        enabled = !isRunning,
-                                        role = Role.DropdownList,
-                                        interactionSource = remember { MutableInteractionSource() },
-                                        indication = ripple(bounded = true, color = Color.White)
-                                    ) { modeDropdownExpanded = true }
-                                    .padding(horizontal = 10.dp),
-                                contentAlignment = Alignment.Center
-                            ) {
-                                Row(
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.spacedBy(2.dp)
-                                ) {
-                                    Text(
-                                        text = state.outputMode.label,
-                                        color = Color.White,
-                                        fontSize = 12.sp,
-                                        fontWeight = FontWeight.Bold
-                                    )
-                                    Icon(
-                                        imageVector = Icons.Filled.ArrowDropDown,
-                                        contentDescription = "Select Video or Image mode",
-                                        tint = Color.White,
-                                        modifier = Modifier.size(18.dp)
-                                    )
-                                }
-
-                                DropdownMenu(
-                                    expanded = modeDropdownExpanded,
-                                    onDismissRequest = { modeDropdownExpanded = false },
-                                    modifier = Modifier.background(EditoraSurface)
-                                ) {
-                                    DropdownMenuItem(
-                                        text = {
-                                            Text(
-                                                text = "Video",
-                                                color = if (state.outputMode == OutputMode.VIDEO) EditoraAccentCyan else EditoraTextPrimary,
-                                                fontSize = 13.sp,
-                                                fontWeight = if (state.outputMode == OutputMode.VIDEO) FontWeight.Bold else FontWeight.Normal
-                                            )
-                                        },
-                                        onClick = {
-                                            modeDropdownExpanded = false
-                                            onSelectOutputMode(OutputMode.VIDEO)
-                                        },
-                                        modifier = Modifier.testTag("mode_option_video")
-                                    )
-                                    DropdownMenuItem(
-                                        text = {
-                                            Text(
-                                                text = "Image",
-                                                color = if (state.outputMode == OutputMode.IMAGE) EditoraAccentCyan else EditoraTextPrimary,
-                                                fontSize = 13.sp,
-                                                fontWeight = if (state.outputMode == OutputMode.IMAGE) FontWeight.Bold else FontWeight.Normal
-                                            )
-                                        },
-                                        onClick = {
-                                            modeDropdownExpanded = false
-                                            onSelectOutputMode(OutputMode.IMAGE)
-                                        },
-                                        modifier = Modifier.testTag("mode_option_image")
-                                    )
-                                }
                             }
                         }
                     }
+                )
 
-                    if (isRunning) {
-                        EditoraButton(
-                            text = "Cancel",
-                            onClick = onCancelStage2,
-                            tone = EditoraButtonTone.DANGER,
-                            testTag = "cancel_stage2_button"
+                if (!state.isOptionsPromptExpanded) {
+                    val promptPreview = state.extraNotes.trim()
+                        .replace('\n', ' ')
+                        .takeIf { it.isNotBlank() }
+                        ?: "No prompt entered"
+                    val audioStatus = if (state.includeAudioTrack) "Audio: ON" else "Audio: OFF"
+                    val qaStatus = if (state.autoVisualQa) "QA: ON" else "QA: OFF"
+                    Surface(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(10.dp))
+                            .clickable(role = Role.Button) { onToggleOptionsPromptExpanded() },
+                        shape = RoundedCornerShape(10.dp),
+                        color = EditoraTerminalBg,
+                        border = BorderStroke(1.dp, EditoraBorder)
+                    ) {
+                        Text(
+                            text = "Minimized • $audioStatus • $qaStatus • \"$promptPreview\" • Tap to expand",
+                            style = EditoraMonoStyle.copy(fontSize = 11.sp),
+                            color = EditoraTextMuted,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp)
                         )
                     }
                 }
 
-                LiveProcessMonitor(
-                    state = state.stage2Monitor,
-                    onSwitchModel = onNavigateToSettings,
-                    testTagPrefix = "stage2"
-                )
+                AnimatedVisibility(visible = state.isOptionsPromptExpanded) {
+                    Column(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        ToggleSettingRow(
+                            label = "Include Audio Track (Ref / Custom / AI)",
+                            checked = state.includeAudioTrack,
+                            onCheckedChange = onToggleIncludeAudio,
+                            testTag = "use_ref_audio_toggle"
+                        )
+
+                        ToggleSettingRow(
+                            label = "Auto Visual QA & Self-Fix (Style Check)",
+                            checked = state.autoVisualQa,
+                            onCheckedChange = onToggleAutoVisualQa,
+                            testTag = "auto_visual_qa_toggle"
+                        )
+
+                        if (hasAnyTracking) {
+                            ToggleSettingRow(
+                                label = "Attach Object Tracking Data to Prompts",
+                                checked = state.includeTrackingInPrompts,
+                                onCheckedChange = onToggleIncludeTracking,
+                                testTag = "include_tracking_toggle"
+                            )
+                        }
+
+                        EditoraTextField(
+                            value = state.extraNotes,
+                            onValueChange = onExtraNotesChanged,
+                            placeholder = "AI Prompt / Guidance (e.g. 'Place photos inside exact tile grid size, make tiles mirror-like, add an animated piano on screen' OR without reference: 'Create an anime style piano animation for video')",
+                            singleLine = false,
+                            minLines = 3,
+                            maxLines = 5,
+                            testTag = "extra_notes_input"
+                        )
+
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            // Split Gradient Button: Main Action + Extreme Right Dropdown
+                            val splitShape = RoundedCornerShape(12.dp)
+                            val gradientBrush = Brush.linearGradient(listOf(EditoraAccent, EditoraAccentIndigo))
+                            var modeDropdownExpanded by remember { mutableStateOf(false) }
+
+                            Surface(
+                                shape = splitShape,
+                                color = Color.Transparent,
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .defaultMinSize(minHeight = 48.dp)
+                                    .clip(splitShape)
+                                    .background(brush = gradientBrush, alpha = if (canBuild) 1f else 0.42f)
+                            ) {
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .height(48.dp),
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    // Left Area: Main trigger action
+                                    Box(
+                                        modifier = Modifier
+                                            .weight(1f)
+                                            .fillMaxHeight()
+                                            .testTag("build_edit_button")
+                                            .clickable(
+                                                enabled = canBuild,
+                                                role = Role.Button,
+                                                interactionSource = remember { MutableInteractionSource() },
+                                                indication = ripple(bounded = true, color = Color.White)
+                                            ) { onBuildEdit() }
+                                            .padding(start = 14.dp, end = 6.dp),
+                                        contentAlignment = Alignment.CenterStart
+                                    ) {
+                                        Text(
+                                            text = "AI Plan & Generate Live Edit",
+                                            color = if (canBuild) Color.White else Color.White.copy(alpha = 0.5f),
+                                            fontSize = 13.sp,
+                                            fontWeight = FontWeight.Bold,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                    }
+
+                                    // Subtle vertical separator
+                                    Box(
+                                        modifier = Modifier
+                                            .width(1.dp)
+                                            .height(24.dp)
+                                            .background(Color.White.copy(alpha = 0.28f))
+                                    )
+
+                                    // Extreme Right Area: Mode Dropdown Selector
+                                    Box(
+                                        modifier = Modifier
+                                            .fillMaxHeight()
+                                            .testTag("output_mode_selector_button")
+                                            .clickable(
+                                                enabled = !isRunning,
+                                                role = Role.DropdownList,
+                                                interactionSource = remember { MutableInteractionSource() },
+                                                indication = ripple(bounded = true, color = Color.White)
+                                            ) { modeDropdownExpanded = true }
+                                            .padding(horizontal = 10.dp),
+                                        contentAlignment = Alignment.Center
+                                    ) {
+                                        Row(
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.spacedBy(2.dp)
+                                        ) {
+                                            Text(
+                                                text = state.outputMode.label,
+                                                color = Color.White,
+                                                fontSize = 12.sp,
+                                                fontWeight = FontWeight.Bold
+                                            )
+                                            Icon(
+                                                imageVector = Icons.Filled.ArrowDropDown,
+                                                contentDescription = "Select Video or Image mode",
+                                                tint = Color.White,
+                                                modifier = Modifier.size(18.dp)
+                                            )
+                                        }
+
+                                        DropdownMenu(
+                                            expanded = modeDropdownExpanded,
+                                            onDismissRequest = { modeDropdownExpanded = false },
+                                            modifier = Modifier.background(EditoraSurface)
+                                        ) {
+                                            DropdownMenuItem(
+                                                text = {
+                                                    Text(
+                                                        text = "Video",
+                                                        color = if (state.outputMode == OutputMode.VIDEO) EditoraAccentCyan else EditoraTextPrimary,
+                                                        fontSize = 13.sp,
+                                                        fontWeight = if (state.outputMode == OutputMode.VIDEO) FontWeight.Bold else FontWeight.Normal
+                                                    )
+                                                },
+                                                onClick = {
+                                                    modeDropdownExpanded = false
+                                                    onSelectOutputMode(OutputMode.VIDEO)
+                                                },
+                                                modifier = Modifier.testTag("mode_option_video")
+                                            )
+                                            DropdownMenuItem(
+                                                text = {
+                                                    Text(
+                                                        text = "Image",
+                                                        color = if (state.outputMode == OutputMode.IMAGE) EditoraAccentCyan else EditoraTextPrimary,
+                                                        fontSize = 13.sp,
+                                                        fontWeight = if (state.outputMode == OutputMode.IMAGE) FontWeight.Bold else FontWeight.Normal
+                                                    )
+                                                },
+                                                onClick = {
+                                                    modeDropdownExpanded = false
+                                                    onSelectOutputMode(OutputMode.IMAGE)
+                                                },
+                                                modifier = Modifier.testTag("mode_option_image")
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+
+                            if (isRunning) {
+                                EditoraButton(
+                                    text = "Cancel",
+                                    onClick = onCancelStage2,
+                                    tone = EditoraButtonTone.DANGER,
+                                    testTag = "cancel_stage2_button"
+                                )
+                            }
+                        }
+
+                        LiveProcessMonitor(
+                            state = state.stage2Monitor,
+                            onSwitchModel = onNavigateToSettings,
+                            testTagPrefix = "stage2"
+                        )
+                    }
+                }
             }
 
             ExternalScriptCard(
